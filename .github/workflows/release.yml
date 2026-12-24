@@ -31,12 +31,13 @@ jobs:
         if: github.ref_type == 'tag'
         run: |
           grep -qxF "pub const VERSION: str = \"${GITHUB_REF_NAME#v}\"" main.blood
-      - run: sudo apt-get update && sudo apt-get install -y clang
+      - run: sudo apt-get update && sudo apt-get install -y clang tmux
       - name: Install Blood
         run: |
           curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
       - run: blood test
       - name: Build
         run: |
@@ -48,7 +49,7 @@ jobs:
       - name: Test the download on the oldest supported Linux
         run: |
           docker run --rm -v "$PWD:/drain:ro" -e LANG=C.UTF-8 debian:12 sh -ec "
-            apt-get update -qq && apt-get install -y -qq python3 git > /dev/null
+            apt-get update -qq && apt-get install -y -qq python3 git tmux > /dev/null
             useradd -m someone
             mkdir /new && tar -xzf /drain/$DIR.tar.gz -C /new && cd /drain
             su someone -c 'python3 tests/e2e.py /new/$DIR/drain'"

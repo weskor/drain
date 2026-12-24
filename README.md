@@ -15,7 +15,7 @@ over your computer, suggests which build folders can go, and removes them when y
 
 ```sh
 drain          # suggest; changes nothing
-drain clean    # remove what it suggests, after asking
+drain clean    # choose from the suggestions, and remove those
 ```
 
 ```
@@ -29,6 +29,19 @@ It suggests worktrees whose work is all merged, and anything not built for 14 da
 that). It searches your home folder, without hidden folders, and also `~/.cache` and `/var/tmp`. Git
 worktrees are found wherever they are.
 
+`drain clean` shows the same list to choose from. Everything starts selected; nothing goes until you press
+Enter and then `y`. What it did is printed when you close the list.
+
+| Key | Does |
+|---|---|
+| up, down, `k`, `j`, Page Up, Page Down, Home, End | move |
+| Space | select or deselect |
+| `a` | select all, or none |
+| Enter, then `y` | remove what is selected |
+| `q`, Esc, Ctrl-C | go back or leave; while removing: stop |
+
+Without a full terminal, or with its output going elsewhere, it asks one yes-or-no question instead.
+
 To see every build folder in some projects, or clear just those:
 
 ```sh
@@ -36,7 +49,7 @@ drain ~/workspace
 drain clean ~/workspace/app
 ```
 
-To choose with [`bite`](https://github.com/weskor/bite):
+To choose with a fuzzy search, using [`bite`](https://github.com/weskor/bite):
 
 ```sh
 drain --paths | bite -m | xargs -rd '\n' drain clean
@@ -103,6 +116,7 @@ Needs Clang 16 or newer and [Blood](https://github.com/anomalyco/blood#get-start
 
 ```sh
 git clone https://github.com/weskor/drain && cd drain
+blood pkg fetch
 blood build -o drain
 ```
 
@@ -112,5 +126,5 @@ Bug reports and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md
 
 ## License
 
-[MIT](LICENSE). The program includes Blood's standard library, also MIT; see
+[MIT](LICENSE). The program includes Blood's standard library and terminal packages, also MIT; see
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

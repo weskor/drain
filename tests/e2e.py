@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs the built program on throwaway projects and checks what it says, removes and leaves alone.
 Usage: tests/e2e.py [path/to/drain [test name...]]"""
-import fcntl, os, pty, select, shutil, subprocess, sys, tempfile, time, traceback
+import fcntl, os, pty, select, shlex, shutil, subprocess, sys, tempfile, time, traceback
 from concurrent.futures import ThreadPoolExecutor
 
 DRAIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./drain")
@@ -35,7 +35,7 @@ class Lab:
         return r.returncode, r.stdout, r.stderr
     def asked(self, answer, *a):
         pid, fd = pty.fork()
-        if pid == 0: os.chdir(self.dir); os.execve(DRAIN, [DRAIN, *a], {**ENV, "HOME": self.dir, "DRAIN_TEMP": self.dir + "/temp", "XDG_STATE_HOME": self.dir + "/state"})
+        if pid == 0: os.chdir(self.dir); os.execve(DRAIN, [DRAIN, *a], {**ENV, "TERM": "dumb", "HOME": self.dir, "DRAIN_TEMP": self.dir + "/temp", "XDG_STATE_HOME": self.dir + "/state"})
         out = b""; sent = False; end = time.time() + 15
         while time.time() < end:
             if select.select([fd], [], [], .1)[0]:
@@ -225,6 +225,86 @@ def a_merge_clears_the_merged_worktrees():
         finally: p.kill(); p.wait()
         for kept in (d, still, busy, fresh): assert there(kept, "target/debug/deps/lib.rlib"), kept
         assert there(d, "ran") and there(done, "done.rs") and "Removed" in open(l.dir + "/state/drain/log").read(); eq(git(d, "status", "--porcelain", "done.rs"), "")
+
+class Term:
+    """`drain clean` in a real terminal: a tmux of its own."""
+    def __init__(self, lab, args="clean", cols=90, rows=16):
+        self.sock = os.path.basename(lab.dir); self.rc = lab.dir + "/rc"; put(lab.dir + "/go.sh", f"echo above\n{shlex.quote(DRAIN)} {args}\necho $? > {self.rc}.tmp; mv {self.rc}.tmp {self.rc}\nstty -a | grep -ow -e '-*echo' ; exec sleep 60\n")
+        env = {**ENV, "HOME": lab.dir, "DRAIN_TEMP": lab.dir + "/temp"}; env.pop("TMUX", None)
+        subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", "new-session", "-d", "-x", str(cols), "-y", str(rows), "-c", lab.dir, "sh go.sh"], env=env, check=True)
+    def __enter__(self): return self
+    def __exit__(self, *_): self.tmux("kill-server")
+    def tmux(self, *a): return subprocess.run(["tmux", "-L", self.sock, *a], capture_output=True, text=True).stdout
+    def screen(self): return self.tmux("capture-pane", "-p")
+    def keys(self, *k): self.tmux("send-keys", *k)
+    def until(self, *texts):
+        end = time.time() + 15
+        while time.time() < end:
+            s = self.screen()
+            if all(t in s for t in texts): return s
+            time.sleep(.03)
+        raise AssertionError(f"waited for {texts}; screen was:\n{self.screen()}")
+    def end(self):
+        end = time.time() + 15
+        while not there(self.rc) and time.time() < end: time.sleep(.03)
+        return int(open(self.rc).read()), self.until("above", "echo")
+
+def spare(l, *names):
+    out = []
+    for i, n in enumerate(names): p = l.project(n); put(p + "/target/debug/more", "z" * 400_000 * (len(names) - i)); cargo(p); age(p + "/target", 30); out.append(p)
+    return out
+
+@test
+def the_checklist_removes_only_what_is_ticked():
+    with Lab() as l:
+        a, b, c = spare(l, "aa", "bb", "cc")
+        with Term(l) as t:
+            s = t.until("3 of 3 selected", "enter remove"); assert s.index("~/aa") < s.index("~/bb") < s.index("~/cc") and "not built for 30 days" in s, s
+            t.keys("Down", "Space"); t.until("2 of 3 selected", "[ ]"); t.keys("Enter"); t.until("in 2 places", "y yes"); assert there(a, "target")
+            t.keys("Enter"); t.until("space select"); assert there(a, "target")                 # a second Enter is not a yes
+            t.keys("Enter"); t.until("y yes"); t.keys("y"); s = t.until("enter close"); eq(s.count("removed"), 3); t.keys("Enter")
+            rc, s = t.end(); eq(rc, 0); assert "-echo" not in s and "Removed ~/aa/target" in s and "bb" not in s and "in all" in s, s
+        assert not there(a, "target") and there(b, "target/debug/more") and not there(c, "target") and there(a, "src/main.rs")
+
+@test
+def leaving_the_checklist_removes_nothing():
+    with Lab() as l:
+        a, = spare(l, "aa")
+        for keys in (["q"], ["Escape"], ["C-c"], ["Space", "Enter", "q"], ["Enter", "n", "q"]):
+            if there(l.dir, "rc"): os.remove(l.dir + "/rc")
+            with Term(l) as t:
+                t.until("1 of 1 selected")
+                for k in keys: t.keys(k); time.sleep(.05)
+                rc, s = t.end(); eq(rc, 130); assert "Nothing was removed" in s, s
+            assert there(a, "target/debug/more"), keys
+
+@test
+def the_checklist_checks_again():
+    with Lab() as l:
+        a, b = spare(l, "aa", "bb")
+        with Term(l) as t:
+            t.until("2 of 2 selected"); put(a + "/target/debug/new"); t.keys("Enter"); t.until("y yes"); t.keys("y")
+            s = t.until("enter close", "left 1 place alone", "left: something was built in it just now"); t.keys("q"); rc, s = t.end(); eq(rc, 1); assert "drain: left ~/aa/target" in s, s
+        assert there(a, "target/debug/new") and not there(b, "target")
+
+@test
+def a_removal_can_be_stopped_and_finished():
+    with Lab() as l:
+        a, b = spare(l, "aa", "bb"); big = a + "/target/debug/d"
+        for d in range(100): os.makedirs(f"{big}{d}")
+        for i in range(100_000): os.close(os.open(f"{big}{i % 100}/{i}", os.O_CREAT | os.O_WRONLY))
+        age(a + "/target", 30)
+        with Term(l) as t:
+            t.until("2 of 2 selected"); t.keys("Enter"); t.until("y yes"); t.keys("y"); t.until("q stop"); t.keys("q"); t.until("enter close"); t.keys("Enter"); rc, s = t.end()
+        eq(rc, 130); assert "stopped part-way" in s and "Removed 0 B" not in s and there(a, "target/CACHEDIR.TAG") and there(b, "target/debug/more"), s
+        eq(l.run("clean", "-y", "aa")[0], 0); assert not there(a, "target")
+
+@test
+def the_checklist_fits_any_window():
+    with Lab() as l:
+        spare(l, *[f"p{i:02}" for i in range(20)])
+        with Term(l, cols=60, rows=10) as t:
+            s = t.until("20 of 20 selected"); assert "~/p19" not in s; t.keys("End"); t.until("~/p19"); t.tmux("resize-window", "-x", "24", "-y", "5"); time.sleep(.3); t.until("drain", "p19"); t.tmux("resize-window", "-x", "90", "-y", "30"); t.until("~/p00", "~/p19", "q quit"); t.keys("q"); eq(t.end()[0], 130)
 
 @test
 def odd_names():

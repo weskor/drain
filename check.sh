@@ -1,5 +1,5 @@
 #!/bin/sh
-# Everything that must pass before a change lands. Needs blood, clang, git and python3.
+# Everything that must pass before a change lands. Needs blood, clang, git, tmux and python3.
 set -eu
 cd "$(dirname "$0")"
 blood check

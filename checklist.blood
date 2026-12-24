@@ -1,0 +1,187 @@
+/// The checklist of `drain clean`: what the keys do and how it looks. Nothing here touches the disk or
+/// the terminal, so tests drive it directly.
+namespace drain
+
+@derive(Copy, std.Eq, std.Show)
+pub enum Step { Choosing, Asking, Removing, Done, Quit }
+
+pub enum Fate { Waiting, Going { percent: u64 }, Removed, Left { why: str } }
+
+/// One suggested checkout, with everything that can go in it.
+pub struct Row {
+    pub bytes: u64 = 0,
+    pub why: str = "",
+    pub place: str = "",
+    /// Its build folders, as shown under the list.
+    pub detail: str = "",
+    pub on: bool = true,
+    pub fate: Fate = .Waiting,
+}
+
+pub struct Checklist {
+    pub rows: Vec<Row> = [],
+    pub cursor: u64 = 0,
+    pub top: u64 = 0,
+    /// Rows of the list that fit; drawing sets it.
+    pub page: u64 = 10,
+    pub step: Step = .Choosing,
+    /// Asked to stop while removing.
+    pub stop: bool = false,
+    pub gone: u64 = 0,
+}
+
+pub fn make_row(c: Checkout, why: str, home: str) -> Row {
+    let names: Vec<str> = []
+    for b in c.builds {
+        if b.path.len() > c.path.len() + 1 { names.push(path_text("${b.path[c.path.len() + 1..b.path.len()]}", "")) } else { names.push("the folder itself") }
+    }
+    Row { bytes: c.bytes(), why: why.clone(), place: path_text(c.path, home), detail: std.text.join(names, ", ") }
+}
+
+pub fn Checklist.chosen(l: Checklist) -> (u64, u64) {
+    let count: u64 = 0
+    let bytes: u64 = 0
+    for r in l.rows { if r.on { count += 1; bytes += r.bytes } }
+    (count, bytes)
+}
+
+priv fn move_to(mut l: Checklist, at: i64) {
+    let last: i64 = l.rows.len().to_i64() - 1
+    l.cursor = if at < 0 { 0 } else { std.num.min(at, last).to_u64() }
+}
+
+/// Applies a key. Only `y`, after Enter, starts the removing; a second Enter does not.
+pub fn on_key(mut l: Checklist, code: u32, mods: u8) {
+    let leave: bool = code == 'q' || code == terminal.KEY_ESCAPE || (code == 'c' && (mods & terminal.MOD_CTRL) != 0)
+    if leave {
+        match l.step {
+            .Choosing => l.step = .Quit,
+            .Asking => l.step = .Choosing,
+            .Removing => l.stop = true,
+            .Done => l.step = .Quit,
+            .Quit => {},
+        }
+        return
+    }
+    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT)) != 0 { return }
+    if l.step == .Asking {
+        l.step = if code == 'y' || code == 'Y' { .Removing } else { .Choosing }
+        return
+    }
+    if l.step == .Quit || l.rows.len() == 0 { return }
+    let at: i64 = l.cursor.to_i64()
+    let page: i64 = std.num.max(l.page, 1).to_i64()
+    if code == terminal.KEY_UP || code == 'k' { move_to(mut l, at - 1) }
+    else if code == terminal.KEY_DOWN || code == 'j' { move_to(mut l, at + 1) }
+    else if code == terminal.KEY_PAGE_UP { move_to(mut l, at - page) }
+    else if code == terminal.KEY_PAGE_DOWN { move_to(mut l, at + page) }
+    else if code == terminal.KEY_HOME { move_to(mut l, 0) }
+    else if code == terminal.KEY_END { move_to(mut l, l.rows.len().to_i64()) }
+    else if code == terminal.KEY_ENTER {
+        if l.step == .Done { l.step = .Quit }
+        else if l.step == .Choosing { let (count, _) = l.chosen(); if count > 0 { l.step = .Asking } }
+    }
+    else if l.step == .Choosing && code == ' ' { l.rows[l.cursor].on = !l.rows[l.cursor].on }
+    else if l.step == .Choosing && code == 'a' {
+        let (count, _) = l.chosen()
+        let on: bool = count < l.rows.len()
+        for i in 0..l.rows.len() { l.rows[i].on = on }
+    }
+}
+
+priv fn places(n: u64) -> str { "$n ${if n == 1 { "place" } else { "places" }}" }
+
+pub fn head_text(l: Checklist) -> str {
+    let (count, bytes) = l.chosen()
+    let left: u64 = 0
+    for r in l.rows { if r.fate is .Left { .. } { left += 1 } }
+    match l.step {
+        .Removing => "${size_text(l.gone)} of ${size_text(bytes)} removed",
+        .Done => "removed ${size_text(l.gone)}${if left > 0 { ", left ${places(left)} alone" } else { "" }}",
+        _ => "$count of ${l.rows.len()} selected, ${size_text(bytes)}",
+    }
+}
+
+pub fn foot_text(l: Checklist) -> str {
+    let (count, bytes) = l.chosen()
+    match l.step {
+        .Asking => "Remove the build folders in ${places(count)}, up to ${size_text(bytes)}?   y yes   n no",
+        .Removing => if l.stop { "stopping..." } else { "q stop" },
+        .Done => "enter close",
+        _ => "space select   a all   enter remove   q quit",
+    }
+}
+
+priv fn plain(attr: terminal.Attr) -> terminal.Style { terminal.Style { fg: terminal.Color.Default, bg: terminal.Color.Default, attr } }
+priv fn inked(idx: u8) -> terminal.Style { terminal.Style { fg: terminal.Color.Ansi { idx }, bg: terminal.Color.Default, attr: terminal.ATTR_BOLD } }
+
+/// Writes `s` from `x`, cut at the edge.
+priv fn put(mut g: terminal.Grid, x: u64, y: u64, s: str, style: terminal.Style) {
+    if x < g.cols && y < g.rows { let _ = terminal.put_str_clipped(mut g, x, y, g.cols - x, s, style) }
+}
+
+/// The end of `s` that fits in `room` cells, after a `…` when it was cut: the end of a path says most.
+pub fn tail(s: str, room: u64) -> str {
+    let method: ui.tokens.WidthMethod = ui.tokens.WidthMethod.Unicode
+    if ui.tokens.str_width_with(s, method) <= room { return s.clone() }
+    let from: u64 = 0
+    while from < s.len() && 1 + ui.tokens.str_width_range_with(s, from, s.len(), method, 1) > room {
+        from += 1
+        while from < s.len() && (s.byte(from) & 0xC0) == 0x80 { from += 1 }
+    }
+    "…${s[from..s.len()]}"
+}
+
+/// Lines of the list that fit in `rows`; a low terminal gives up the empty lines and the detail.
+pub fn list_rows(rows: u64) -> u64 { if rows >= 8 { rows - 5 } else if rows > 2 { rows - 2 } else { 0 } }
+
+/// Scrolls so the cursor is in view.
+pub fn fit(mut l: Checklist, rows: u64) {
+    l.page = list_rows(rows)
+    if l.page == 0 { return }
+    if l.cursor < l.top { l.top = l.cursor }
+    if l.cursor >= l.top + l.page { l.top = l.cursor + 1 - l.page }
+    if l.top + l.page > l.rows.len() { l.top = l.rows.len() - std.num.min(l.page, l.rows.len()) }
+}
+
+pub fn paint(mut g: terminal.Grid, l: Checklist) {
+    let dim: terminal.Style = plain(terminal.ATTR_DIM)
+    let bold: terminal.Style = plain(terminal.ATTR_BOLD)
+    put(mut g, 1, 0, "drain", inked(1))
+    put(mut g, 9, 0, head_text(l), bold)
+    let roomy: bool = g.rows >= 8
+    let first: u64 = if roomy { 2 } else { 1 }
+    let page: u64 = list_rows(g.rows)
+    let wide: u64 = 7
+    for r in l.rows { wide = std.num.max(wide, r.why.len()) }
+    let n: u64 = 0
+    while n < page && l.top + n < l.rows.len() {
+        let i: u64 = l.top + n
+        let r: Row = l.rows[i].clone()
+        let y: u64 = first + n
+        let here: bool = i == l.cursor
+        let text: terminal.Style = if !r.on || r.fate is .Removed { dim } else if here { bold } else { plain(terminal.ATTR_NONE) }
+        let mark: str = if r.on { "[x]" } else { "[ ]" }
+        let why: str = r.why.clone()
+        let ink: terminal.Style = text
+        match r.fate {
+            .Waiting => {},
+            .Going { percent } => { mark = " > "; why = "$percent%"; ink = inked(3) },
+            .Removed => { mark = " ok"; why = "removed" },
+            .Left { .. } => { mark = " ! "; why = "left"; ink = inked(3) },
+        }
+        if here { put(mut g, 0, y, ">", inked(1)) }
+        put(mut g, 2, y, mark, ink)
+        let size: str = size_text(r.bytes)
+        put(mut g, 6 + (7 - std.num.min(size.len(), 7)), y, size, text)
+        // In a narrow window the path matters more than the reason.
+        let at: u64 = if g.cols >= 17 + wide + 16 { put(mut g, 15, y, why, ink); 17 + wide } else { 15 }
+        if at < g.cols { put(mut g, at, y, tail(r.place, g.cols - at), text) }
+        n += 1
+    }
+    if roomy && l.cursor < l.rows.len() {
+        let detail: str = match l.rows[l.cursor].fate { .Left { why } => "left: $why", _ => l.rows[l.cursor].detail.clone() }
+        put(mut g, 2, g.rows - 2, detail, dim)
+    }
+    if g.rows > 1 { put(mut g, 2, g.rows - 1, foot_text(l), if l.step == .Asking { inked(3) } else { dim }) }
+}

@@ -1,6 +1,6 @@
 # Third-party notices
 
-The binary links the standard library of Blood, https://github.com/anomalyco/blood, under this license:
+The binary links the standard library and terminal packages of Blood, https://github.com/anomalyco/blood, under this license:
 
 MIT License
 

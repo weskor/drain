@@ -1,7 +1,12 @@
 /// `drain`: finds the build folders that agents and worktrees leave behind, and clears them safely.
 Package {
     name: "drain"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "drain.main"
+    deps: [
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
     ffi: Ffi { symbols: [] }
 }

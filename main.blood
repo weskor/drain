@@ -2,13 +2,13 @@
 /// Exit codes: `0` done, `1` something was left in place, `2` a wrong command, `130` you said no.
 namespace drain
 
-pub const VERSION: str = "0.2.0"
+pub const VERSION: str = "0.3.0"
 
 pub const HELP: str = """
 drain - clear out the build folders that agents and worktrees leave behind
 
 Usage: drain                       suggest what can go, anywhere on this computer
-       drain clean                 remove what it suggests, after asking
+       drain clean                 choose from what it suggests, and remove that
        drain FOLDER...             show every build folder in these projects
        drain clean CHECKOUT...     remove the build folders in these, after asking
        drain after-merge           for a git hook: clear this project's merged worktrees
@@ -188,39 +188,94 @@ priv fn named(names: [str]) -> Option<Vec<Checkout>> needs { std.sys.Fs, std.os.
     .Some(list)
 }
 
-priv fn clean(a: Args) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+/// Starts removing one build folder, or says why not. What was suggested may have been on the screen
+/// for a while: a merged worktree must still be merged and free, and the rest not built since.
+pub fn start_build(c: Checkout, b: Build, suggested: bool, merged_only: bool) -> Start needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks } {
+    let strict: bool = merged_only || (suggested && c.finished())
+    if suggested && !strict && measure([b.path.clone()])[0].used > b.used { return .No { why: "something was built in it just now" } }
+    start_removal(c, b.path, strict)
+}
+
+priv fn tell_end(gone: u64, kept: u64) -> u8 needs { std.sys.Stdio } {
+    say("Removed ${size_text(gone)} in all.\n")
+    if kept > 0 { 1 } else { 0 }
+}
+
+priv fn clean(a: Args) -> u8
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.sys.Clock, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup }
+{
     let list: Vec<Checkout> = []
-    if a.names.len() == 0 {
-        for c in everything() { if advice(c, now(), a.days) is .Some(_) && (!a.finished || c.finished()) { list.push(c.clone()) } }
+    let l: Checklist = Checklist {}
+    let suggested: bool = a.names.len() == 0
+    if suggested {
+        for c in everything() {
+            let .Some(why) = advice(c, now(), a.days) else { continue }
+            if a.finished && !c.finished() { continue }
+            l.rows.push(make_row(c, why, home()))
+            list.push(c.clone())
+        }
     } else {
-        let .Some(l) = named(a.names.view_of()) else { return 2 }
-        list = l
+        let .Some(got) = named(a.names.view_of()) else { return 2 }
+        list = got
         fill(mut list)
     }
     let total: u64 = 0
     let count: u64 = 0
-    for c in list { for b in c.builds { total += b.bytes; count += 1; say("${size_text(b.bytes)}  ${path_text(b.path, home())}\n") } }
+    for c in list { for b in c.builds { total += b.bytes; count += 1 } }
     if count == 0 { say("Nothing to remove.\n"); return 0 }
+    if suggested && std.sys.Stdio.is_tty(1) && std.sys.Stdio.is_tty(2) && (std.sys.Env.var("TERM") ?? "dumb") != "dumb" {
+        if choose(a, list.view_of(), l) is .Some(code) { return code }
+    }
+    for c in list { for b in c.builds { say("${size_text(b.bytes)}  ${path_text(b.path, home())}\n") } }
     if !a.yes && !confirmed("Remove ${if count == 1 { "this build folder" } else { "these $count build folders" }}, up to ${size_text(total)}? [y/N] ") { say("Nothing was removed.\n"); return 130 }
     let live: bool = std.sys.Stdio.is_tty(2)
     let nth: u64 = 0
     let gone: u64 = 0
     let kept: u64 = 0
     for c in list {
-        // A merged worktree that was suggested must still be merged and free when its turn comes.
-        let strict: bool = a.finished || (a.names.len() == 0 && c.finished())
         for b in c.builds {
             nth += 1
             let head: str = "Removing $nth of $count: ${path_text(b.path, home())}, ${size_text(b.bytes)}"
             let shown: u64 = 101
-            let left: Option<str> = remove_build(c, b.path, strict) { percent => if live && percent != shown { shown = percent; show("\r\x1b[K$head, $percent%") } }
+            let left: Option<str> = match start_build(c, b, suggested, a.finished) {
+                .No { why } => .Some(why),
+                .Go { removal } => {
+                    let r: Removal = removal
+                    loop {
+                        if live && r.percent() != shown { shown = r.percent(); show("\r\x1b[K$head, $shown%") }
+                        if !r.step() { break }
+                    }
+                    r.finish()
+                },
+            }
             if live { show("\r\x1b[K") }
-            if left is .Some(why) { kept += 1; std.sys.Stdio.eprintln("drain: left ${path_text(b.path, home())}: ${path_text(why, home())}") }
-            else { gone += b.bytes; say("Removed ${path_text(b.path, home())}, ${size_text(b.bytes)}\n") }
+            if left is .Some(why) { kept += 1; tell_left(b, why) } else { gone += b.bytes; tell_gone(b) }
         }
     }
-    say("Removed ${size_text(gone)} in all.\n")
-    if kept > 0 { 1 } else { 0 }
+    tell_end(gone, kept)
+}
+
+priv fn tell_gone(b: Build) needs { std.sys.Stdio, std.sys.Env } { say("Removed ${path_text(b.path, home())}, ${size_text(b.bytes)}\n") }
+
+priv fn tell_left(b: Build, why: str) needs { std.sys.Stdio, std.sys.Env } { std.sys.Stdio.eprintln("drain: left ${path_text(b.path, home())}: ${path_text(why, home())}") }
+
+/// The checklist. What it did is printed afterwards, so it stays in the terminal's history. `None`
+/// when it could not be shown.
+priv fn choose(a: Args, list: [Checkout], l: Checklist) -> Option<u8>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, std.sys.Env, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup }
+{
+    let shown: Checklist = l.clone()
+    let .Some(tried) = run_checklist(list, mut shown, a.finished, home()) else { return .None }
+    if tried.len() == 0 { say("Nothing was removed.\n"); return .Some(130) }
+    let gone: u64 = 0
+    let kept: u64 = 0
+    for t in tried {
+        let b: Build = list[t.row].builds[t.build].clone()
+        gone += t.freed
+        if t.left is .Some(why) { kept += 1; tell_left(b, why) } else { tell_gone(b) }
+    }
+    let code: u8 = tell_end(gone, kept)
+    .Some(if shown.stop { 130 } else { code })
 }
 
 /// Runs in a git hook, so it must be quick and must never fail the merge. It picks the worktrees and
@@ -258,7 +313,7 @@ priv fn self_path() -> str needs { std.sys.Fs } { try { std.sys.Fs.read_link("/p
 pub fn main() -> u8 {
     provide {
         std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess,
-        std.sys.Clock.Live, std.os.Libc,
+        std.sys.Clock.Live, std.os.Libc, terminal.HostSys, terminal.TermWakeCtlSys, std.os.ExitCleanup,
     } {
         let words: Vec<str> = std.os.args()
         match read_args(words.view_of()) {

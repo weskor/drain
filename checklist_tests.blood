@@ -1,0 +1,67 @@
+/// Keys and drawing of the checklist, without a terminal.
+namespace drain
+
+priv fn sample(n: u64) -> Checklist {
+    let l: Checklist = Checklist {}
+    for i in 0..n { l.rows.push(Row { bytes: 1_000_000 * (i + 1), why: "merged", place: "~/p$i", detail: "target" }) }
+    l
+}
+
+priv fn press(mut l: Checklist, keys: str) { for c in keys.chars() { let v: u32 = c; on_key(mut l, v, 0) } }
+
+test "only y after enter starts removing" {
+    let l: Checklist = sample(3)
+    on_key(mut l, terminal.KEY_ENTER, 0)
+    assert l.step == .Asking
+    on_key(mut l, terminal.KEY_ENTER, 0)
+    assert l.step == .Choosing
+    press(mut l, "y")
+    assert l.step == .Choosing
+    on_key(mut l, terminal.KEY_ENTER, 0)
+    on_key(mut l, 'y', terminal.MOD_CTRL)
+    assert l.step == .Asking
+    press(mut l, "q")
+    assert l.step == .Choosing
+    on_key(mut l, terminal.KEY_ENTER, 0)
+    press(mut l, "y")
+    assert l.step == .Removing && !l.stop
+    press(mut l, " a")
+    assert l.chosen() == (3, 6_000_000)
+    press(mut l, "q")
+    assert l.step == .Removing && l.stop
+}
+
+test "choosing" {
+    let l: Checklist = sample(3)
+    press(mut l, "j jjj ")
+    assert l.chosen() == (1, 1_000_000) && l.cursor == 2
+    press(mut l, "a")
+    assert l.chosen() == (3, 6_000_000)
+    press(mut l, "a")
+    on_key(mut l, terminal.KEY_ENTER, 0)
+    assert l.chosen() == (0, 0) && l.step == .Choosing
+    press(mut l, "kkkkk")
+    assert l.cursor == 0
+}
+
+test "drawing never fails and keeps the cursor in view" (seed: u64, mut random: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic, std.sys.Clock.Fixed } {
+        let l: Checklist = sample(random.pick(40))
+        for _i in 0..12 {
+            let keys: Vec<u32> = [terminal.KEY_UP, terminal.KEY_DOWN, terminal.KEY_PAGE_DOWN, terminal.KEY_PAGE_UP, terminal.KEY_END, terminal.KEY_HOME, ' ', 'a']
+            on_key(mut l, keys[random.pick(keys.len())], 0)
+            let g: terminal.Grid = terminal.new_grid(1 + random.pick(90), 1 + random.pick(20))
+            fit(mut l, g.rows)
+            paint(mut g, l)
+            assert terminal.verify_invariants(g)
+            if l.page > 0 && l.rows.len() > 0 { assert l.cursor >= l.top && l.cursor < l.top + l.page }
+        }
+    }
+}
+
+test "a long path keeps its end" {
+    assert tail("~/a/b", 5) == "~/a/b"
+    assert tail("~/abc/def", 5) == "…/def"
+    assert tail("~/é日本", 4) == "…本"
+    assert tail("abc", 1) == "…"
+}

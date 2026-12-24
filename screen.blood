@@ -1,0 +1,124 @@
+/// Runs the checklist on `/dev/tty`, on the terminal's second screen, so what was there comes back.
+namespace drain
+
+/// How often the screen is redrawn while folders go.
+priv const FRAME_NS: u64 = 60_000_000
+
+/// Draws, waits up to `wait` ns for a key (`-1` for as long as it takes) and applies what came.
+/// `false` when the terminal is gone.
+priv fn turn(mut rt: tui.Runtime<u8>, mut host: terminal.Host, wch: terminal.WakeChannel, mut l: Checklist, wait: i64) -> bool
+    needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
+{
+    if !host.is_tty() { return false }
+    if rt.modes.want != 0u8 { if !host.apply(mut rt.modes) { return false } }
+    fit(mut l, rt.rows.to_u64())
+    let _ = rt.render_with_canvas(host.now(), |mut b| {
+        b.col(.fill()) { b => b.canvas("drain") }
+    }, |_d: tui.engine.Decl, _l: tui.engine.Laid, mut g: terminal.Grid| -> () {
+        terminal.clear(mut g)
+        paint(mut g, l)
+    })
+    if !rt.flush(mut host) { return false }
+    let left: i64 = wait
+    let due: u64 = rt.keys.deadline
+    if due != 0 {
+        let now: u64 = host.now()
+        let until: i64 = if due <= now { 0 } else { (due - now).to_i64() }
+        if left < 0 || until < left { left = until }
+    }
+    host.sync_input_deadline(due)
+    let ready: i32 = wch.wait_host(mut host, -1, left)
+    if ready < 0 { return false }
+    if (ready & (terminal.WAIT_RESIZE | terminal.WAIT_RESUMED)) != 0 {
+        let size: terminal.Winsize = host.size()
+        rt.resize(size.ws_col, size.ws_row)
+    }
+    let buf: [u8; 1024] = [0u8; 1024]
+    let got: i64 = if (ready & terminal.WAIT_INPUT) != 0 { host.read(host.now() + 1, mut buf) } else { 0 }
+    if got == -1 { return false }
+    let is_report: bool = got > 0 && host.last_read_was_report()
+    let events: Vec<terminal.Event> = []
+    let slice: [u8] = buf[0..(if got > 0 { got.to_u64() } else { 0 })]
+    // An empty step lets the decoder settle a lone Escape once its deadline passes.
+    rt.step_host_bytes(slice, is_report, host.now(), mut events)
+    for ev in events {
+        let _ = rt.route_event(ev)
+        match ev { terminal.Event.Key { code, mods, kind, .. } => if kind != terminal.KEY_RELEASE { on_key(mut l, code, mods) }, _ => {} }
+    }
+    true
+}
+
+/// What happened to build folder `build` of checkout `row`; `freed` counts what went, also
+/// when it was stopped; `left` says why it is still there.
+pub struct Outcome { row: u64, build: u64, freed: u64, left: Option<str> }
+
+/// Shows the checklist of `list`, lets the person choose and removes what they confirm. Returns what
+/// was tried, or `None` when there is no terminal to draw on. `l.stop` says whether it was cut short.
+pub fn run_checklist(list: [Checkout], mut l: Checklist, merged_only: bool, home: str) -> Option<Vec<Outcome>>
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let tty: std.os.Fd = try { std.sys.Fs.open("/dev/tty", .ReadWrite)? } catch { std.sys.IoError { .. } => return .None }
+    let fd: i32 = std.os.into_raw(move tty)
+    let host: terminal.Host = terminal.host_open_fds(fd, fd, terminal.HostOptions { mouse: false })
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        std.sys.Fs.close_quiet(std.os.from_raw(fd))
+        return .None
+    }
+    let wch: terminal.WakeChannel = terminal.WakeChannel.open()
+    let ws: terminal.Winsize = host.size()
+    let rt: tui.Runtime<u8> = tui.Runtime.new<u8>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, terminal.caps_from_env(), tui.RunConfig { mouse: false })
+    rt.note_host_size(ws)
+    let alive: bool = true
+    let out: Vec<Outcome> = []
+    while alive && (l.step == .Choosing || l.step == .Asking) { alive = turn(mut rt, mut host, wch, mut l, -1) }
+    if alive && l.step == .Removing {
+        for i in 0..list.len {
+            if !l.rows[i].on || l.stop { continue }
+            l.cursor = i
+            l.rows[i].fate = .Going { percent: 0 }
+            let before: u64 = l.gone
+            let done: u64 = 0
+            let left: Option<str> = .None
+            for j in 0..list[i].builds.len() {
+                let size: u64 = list[i].builds[j].bytes
+                let freed: u64 = 0
+                let left_by: Option<str> = match start_build(list[i], list[i].builds[j], true, merged_only) {
+                    .No { why } => .Some(why),
+                    .Go { removal } => {
+                        let r: Removal = removal
+                        let next: u64 = 0
+                        loop {
+                            if host.now() >= next {
+                                let now: u64 = done + size / 100 * r.percent()
+                                l.gone = before + now
+                                l.rows[i].fate = .Going { percent: now * 100 / std.num.max(l.rows[i].bytes, 1) }
+                                alive = turn(mut rt, mut host, wch, mut l, 0)
+                                next = host.now() + FRAME_NS
+                                // Without a terminal nobody can say stop any more, so it stops.
+                                if !alive { l.stop = true }
+                            }
+                            if l.stop { freed = r.freed(); break .Some(STOPPED) }
+                            if !r.step() { break r.finish() }
+                        }
+                    },
+                }
+                let why: Option<str> = match left_by { .Some(w) => .Some(path_text(w, home)), .None => .None }
+                if why is .None { freed = size }
+                out.push(Outcome { row: i, build: j, freed, left: why.clone() })
+                done += freed
+                if why is .Some(w) { if left is .None { left = .Some(w) } }
+                if l.stop { break }
+            }
+            l.gone = before + done
+            l.rows[i].fate = match left { .Some(why) => .Left { why }, .None => if done < l.rows[i].bytes && l.stop { .Left { why: "stopped" } } else { .Removed } }
+        }
+        l.step = .Done
+        for i in 0..l.rows.len() { if l.rows[i].fate is .Left { .. } { l.cursor = i; break } }
+        while alive && l.step == .Done { alive = turn(mut rt, mut host, wch, mut l, -1) }
+    }
+    let _ = terminal.Host.close(move host)
+    terminal.WakeChannel.close(move wch)
+    std.sys.Fs.close_quiet(std.os.from_raw(fd))
+    .Some(out)
+}
