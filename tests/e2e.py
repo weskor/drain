@@ -292,11 +292,15 @@ def a_removal_can_be_stopped_and_finished():
     with Lab() as l:
         a, b = spare(l, "aa", "bb"); big = a + "/target/debug/d"
         for d in range(100): os.makedirs(f"{big}{d}")
-        for i in range(100_000): os.close(os.open(f"{big}{i % 100}/{i}", os.O_CREAT | os.O_WRONLY))
+        for i in range(100_000):
+            with open(f"{big}{i % 100}/{i}", "wb", 0) as f:
+                if i // 100 % 10 == 0: f.write(b"x")
         age(a + "/target", 30)
         with Term(l) as t:
             t.until("2 of 2 selected"); t.keys("Enter"); t.until("y yes"); t.keys("y"); t.until("q stop"); t.keys("q"); t.until("enter close"); t.keys("Enter"); rc, s = t.end()
-        eq(rc, 130); assert "stopped part-way" in s and "Removed 0 B" not in s and there(a, "target/CACHEDIR.TAG") and there(b, "target/debug/more"), s
+        eq(rc, 130); assert "stopped part-way" in s and there(a, "target/CACHEDIR.TAG") and there(b, "target/debug/more"), s
+        whole = there(a, "target/debug/more") and sum(len(os.listdir(f"{big}{d}")) for d in range(100)) == 100_000
+        eq("Removed 0 B" in s, whole)                                                       # it counts what went before the stop
         eq(l.run("clean", "-y", "aa")[0], 0); assert not there(a, "target")
 
 @test
