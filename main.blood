@@ -1,33 +1,46 @@
-/// `drain`: shows the build folders in your projects and git worktrees, and clears the ones you name.
+/// `drain`: suggests which build folders on this computer can go, and clears them.
 /// Exit codes: `0` done, `1` something was left in place, `2` a wrong command, `130` you said no.
 namespace drain
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.2.0"
 
 pub const HELP: str = """
 drain - clear out the build folders that agents and worktrees leave behind
 
-Usage: drain [FOLDER...]           show them; changes nothing
+Usage: drain                       suggest what can go, anywhere on this computer
+       drain clean                 remove what it suggests, after asking
+       drain FOLDER...             show every build folder in these projects
        drain clean CHECKOUT...     remove the build folders in these, after asking
+       drain after-merge           for a git hook: clear this project's merged worktrees
 
-FOLDER is a project, or a folder of projects (default: the current folder). Git worktrees are
-found wherever they are. A build folder is a cargo target or a node_modules that git ignores.
+It suggests a worktree whose work is all merged, and anything not built for 14 days. FOLDER is a
+project, or a folder of projects; git worktrees are found wherever they are. A build folder is a
+cargo target or a node_modules that git ignores, or a cargo folder outside any project.
 
-      --finished    only worktrees whose work is all committed and also in main or a remote
+      --days N      suggest what was not built for N days instead of 14
+      --finished    only worktrees whose work is all merged; with clean, also leave those alone
+                    that a program is working in
       --paths       print only the paths, for other programs
-  -y, --yes         with clean: do not ask
+  -y, --yes         with clean CHECKOUT: do not ask
   -h, --help        this text
       --version     the version
+
+To clear merged worktrees after every merge or pull, in every project (git 2.54 or newer):
+  git config --global hook.drain.event post-merge
+  git config --global hook.drain.command 'drain after-merge'
 
 drain never removes code, commits or worktrees. It leaves a build folder alone while cargo is
 building in it or a program runs from it.
 """
 
+pub enum Task { Look, Clean, AfterMerge }
+
 pub struct Args {
-    clean: bool = false,
+    task: Task = .Look,
     yes: bool = false,
     finished: bool = false,
     paths: bool = false,
+    days: i64 = 14,
     names: Vec<str> = [],
 }
 
@@ -40,10 +53,19 @@ pub enum Ask {
 pub fn read_args(words: [str]) -> Ask {
     let a: Args = Args {}
     let plain: bool = false
+    let days: bool = false
     for i in 0..words.len {
         let w: str = words[i].clone()
-        if plain || !w.starts_with("-") || w == "-" {
-            if i == 0 && w == "clean" { a.clean = true } else if w.len() == 0 { return .Bad { why: "a folder has no name" } } else { a.names.push(w) }
+        if days {
+            a.days = try { std.num.parse_u64(w)?.to_i64() } catch { std.Malformed { .. } => -1, std.Overflow { .. } => -1 }
+            if a.days < 0 || a.days > 100_000 { return .Bad { why: "--days needs a number" } }
+            days = false
+        }
+        else if plain || !w.starts_with("-") || w == "-" {
+            if i == 0 && w == "clean" { a.task = .Clean }
+            else if i == 0 && w == "after-merge" { a.task = .AfterMerge }
+            else if w.len() == 0 { return .Bad { why: "a folder has no name" } }
+            else { a.names.push(w) }
         }
         else if w == "--" { plain = true }
         else if w == "-h" || w == "--help" { return .Say { text: HELP } }
@@ -51,11 +73,14 @@ pub fn read_args(words: [str]) -> Ask {
         else if w == "-y" || w == "--yes" { a.yes = true }
         else if w == "--finished" { a.finished = true }
         else if w == "--paths" { a.paths = true }
+        else if w == "--days" { days = true }
         else { return .Bad { why: "unknown option $w" } }
     }
-    if a.clean && a.names.len() == 0 { return .Bad { why: "clean needs the checkouts to clear" } }
-    if a.clean && (a.finished || a.paths) { return .Bad { why: "--finished and --paths are for looking, not for clean" } }
-    if !a.clean && a.yes { return .Bad { why: "--yes is only for clean" } }
+    if days { return .Bad { why: "--days needs a number" } }
+    if a.paths && !(a.task is .Look) { return .Bad { why: "--paths is only for looking" } }
+    if a.yes && !(a.task is .Clean && a.names.len() > 0) { return .Bad { why: "--yes needs clean and the checkouts to clear" } }
+    // Git gives this hook a number, which says nothing `drain` needs.
+    if a.task is .AfterMerge { a.names = [] }
     .Run { args: a }
 }
 
@@ -69,20 +94,50 @@ priv fn show(text: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_err_
 
 priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
 
+/// Where temporary builds go, besides `~/.cache`. Tests point it at a folder of their own.
+priv fn temp() -> str needs { std.sys.Env } { std.sys.Env.var("DRAIN_TEMP") ?? "/var/tmp" }
+
+priv fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
 /// Finds and measures the build folders of every checkout in `list`.
 priv fn fill(mut list: Vec<Checkout>) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Stdio } {
     let paths: Vec<str> = []
     let owner: Vec<u64> = []
-    for i in 0..list.len() { for b in find_builds(list[i].path) { paths.push(b.clone()); owner.push(i) } }
+    for i in 0..list.len() {
+        if list[i].loose { paths.push(list[i].path.clone()); owner.push(i); continue }
+        for b in find_builds(list[i].path) { paths.push(b.clone()); owner.push(i) }
+    }
     if paths.len() > 0 { note("Measuring ${paths.len()} build ${if paths.len() == 1 { "folder" } else { "folders" }}...") }
-    let sizes: Vec<u64> = measure(paths.view_of())
-    for i in 0..paths.len() { list[owner[i]].builds.push(Build { path: paths[i].clone(), bytes: sizes[i] }) }
+    let built: Vec<Build> = measure(paths.view_of())
+    for i in 0..paths.len() { list[owner[i]].builds.push(built[i].clone()) }
+}
+
+/// Everything on this computer, the biggest first, with what is needed to judge it.
+priv fn everything() -> Vec<Checkout> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, std.sys.Env } {
+    note("Looking for projects...")
+    let list: Vec<Checkout> = find_everything(home(), temp())
+    ask_git(mut list)
+    fill(mut list)
+    let programs: Vec<Running> = running()
+    for i in 0..list.len() {
+        // A shell left open in an old project is no reason to keep its build; one in a merged
+        // worktree may be an agent about to go on.
+        if list[i].finished() && occupied(list[i].path, programs.view_of()) is .Some(why) { list[i].busy = why }
+        for b in list[i].builds.clone() { if in_use(b.path, programs.view_of()) is .Some(why) { list[i].busy = why } }
+    }
+    list.sort_by { x, y => if x.bytes() > y.bytes() { .Less } else if x.bytes() < y.bytes() { .Greater } else { .Equal } }
+    list
 }
 
 priv fn look(a: Args) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
-    let roots: Vec<str> = if a.names.len() > 0 { a.names.clone() } else { ["."] }
-    for r in roots { if !can_open(r) { std.sys.Stdio.eprintln("drain: cannot open ${path_text(r, "")}"); return 2 } }
-    let all: Vec<Checkout> = find_checkouts(roots.view_of())
+    if a.names.len() == 0 && !a.finished {
+        let all: Vec<Checkout> = everything()
+        if a.paths { for c in all { if advice(c, now(), a.days) is .Some(_) { say("${c.path}\n") } } }
+        else { say(suggestions(all.view_of(), home(), now(), a.days)) }
+        return 0
+    }
+    for r in a.names { if !can_open(r) { std.sys.Stdio.eprintln("drain: cannot open ${path_text(r, "")}"); return 2 } }
+    let all: Vec<Checkout> = if a.names.len() > 0 { find_checkouts(a.names.view_of()) } else { find_everything(home(), temp()) }
     if all.len() == 0 { std.sys.Stdio.eprintln("drain: no git projects here; name a project or a folder that holds some"); return 1 }
     ask_git(mut all)
     let list: Vec<Checkout> = []
@@ -93,7 +148,7 @@ priv fn look(a: Args) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Process, st
     }
     fill(mut list)
     list.sort_by { x, y => if x.bytes() > y.bytes() { .Less } else if x.bytes() < y.bytes() { .Greater } else { .Equal } }
-    say(report(list.view_of(), home(), std.sys.Clock.wall().ns / 1_000_000_000))
+    say(report(list.view_of(), home(), now()))
     0
 }
 
@@ -117,30 +172,48 @@ priv fn has(list: [Checkout], path: str) -> bool {
     false
 }
 
-priv fn clean(a: Args) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, std.sys.Env } {
+/// The checkouts and loose folders named, or `None` after saying which name is wrong.
+priv fn named(names: [str]) -> Option<Vec<Checkout>> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Env } {
     let list: Vec<Checkout> = []
-    for name in a.names {
+    for name in names {
         let real: str = try { std.sys.Fs.resolve(name)? } catch { std.sys.IoError { .. } => "" }
-        let hit: bool = false
-        if real.len() > 0 { for c in find_checkouts([real.clone()]) { if c.path == real { hit = true; if !has(list.view_of(), real) { list.push(c.clone()) }; break } } }
-        if !hit { std.sys.Stdio.eprintln("drain: ${path_text(name, home())} is not a project or worktree; nothing was removed"); return 2 }
+        let hit: Option<Checkout> = .None
+        if real.len() > 0 {
+            if is_loose(real) { hit = .Some(loose_one(real)) }
+            else { for c in find_checkouts([real.clone()]) { if c.path == real { hit = .Some(c.clone()); break } } }
+        }
+        let .Some(c) = hit else { std.sys.Stdio.eprintln("drain: ${path_text(name, home())} is not a project or worktree; nothing was removed"); return .None }
+        if !has(list.view_of(), real) { list.push(c) }
     }
-    fill(mut list)
+    .Some(list)
+}
+
+priv fn clean(a: Args) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let list: Vec<Checkout> = []
+    if a.names.len() == 0 {
+        for c in everything() { if advice(c, now(), a.days) is .Some(_) && (!a.finished || c.finished()) { list.push(c.clone()) } }
+    } else {
+        let .Some(l) = named(a.names.view_of()) else { return 2 }
+        list = l
+        fill(mut list)
+    }
     let total: u64 = 0
     let count: u64 = 0
     for c in list { for b in c.builds { total += b.bytes; count += 1; say("${size_text(b.bytes)}  ${path_text(b.path, home())}\n") } }
     if count == 0 { say("Nothing to remove.\n"); return 0 }
-    if !a.yes && !confirmed("Remove ${if count == 1 { "this build folder" } else { "these $count build folders" }}, ${size_text(total)}? [y/N] ") { say("Nothing was removed.\n"); return 130 }
+    if !a.yes && !confirmed("Remove ${if count == 1 { "this build folder" } else { "these $count build folders" }}, up to ${size_text(total)}? [y/N] ") { say("Nothing was removed.\n"); return 130 }
     let live: bool = std.sys.Stdio.is_tty(2)
     let nth: u64 = 0
     let gone: u64 = 0
     let kept: u64 = 0
     for c in list {
+        // A merged worktree that was suggested must still be merged and free when its turn comes.
+        let strict: bool = a.finished || (a.names.len() == 0 && c.finished())
         for b in c.builds {
             nth += 1
             let head: str = "Removing $nth of $count: ${path_text(b.path, home())}, ${size_text(b.bytes)}"
             let shown: u64 = 101
-            let left: Option<str> = remove_build(c.path, b.path) { percent => if live && percent != shown { shown = percent; show("\r\x1b[K$head, $percent%") } }
+            let left: Option<str> = remove_build(c, b.path, strict) { percent => if live && percent != shown { shown = percent; show("\r\x1b[K$head, $percent%") } }
             if live { show("\r\x1b[K") }
             if left is .Some(why) { kept += 1; std.sys.Stdio.eprintln("drain: left ${path_text(b.path, home())}: ${path_text(why, home())}") }
             else { gone += b.bytes; say("Removed ${path_text(b.path, home())}, ${size_text(b.bytes)}\n") }
@@ -150,6 +223,36 @@ priv fn clean(a: Args) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Process, s
     if kept > 0 { 1 } else { 0 }
 }
 
+/// Runs in a git hook, so it must be quick and must never fail the merge. It picks the worktrees and
+/// leaves the removing to a `drain` of its own in the background, which checks everything again.
+priv fn after_merge() -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Stdio, std.sys.Env } {
+    let all: Vec<Checkout> = find_checkouts(["."])
+    ask_git(mut all)
+    let programs: Vec<Running> = running()
+    let cmd: std.sys.Command = std.sys.command("sh")
+    let state: str = std.sys.Env.var("XDG_STATE_HOME") ?? std.path.join(home(), ".local/state")
+    let log: str = std.path.join(state, "drain/log")
+    cmd.args = ["-c", "mkdir -p \"$${1%/*}\" && exec >>\"$$1\" 2>&1 </dev/null && shift && date && setsid \"$$@\" &", "drain", log.clone(), self_path(), "clean", "--yes", "--finished", "--"]
+    let count: u64 = 0
+    for c in all {
+        if !c.finished() || occupied(c.path, programs.view_of()) is .Some(_) || !had_work(c.path) || find_builds(c.path).len() == 0 { continue }
+        cmd.args.push(c.path.clone())
+        std.sys.Stdio.eprintln("drain: merged, so clearing its build folders in the background: ${path_text(c.path, home())}")
+        count += 1
+    }
+    if count == 0 { return 0 }
+    cmd.stdout = .Null
+    cmd.stderr = .Null
+    try { let _ = std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("drain: could not start: $kind"),
+        std.sys.Nonzero { .. } => std.sys.Stdio.eprintln("drain: could not start; is ${path_text(log, home())} writable?"),
+    }
+    0
+}
+
+/// This program, so the background one is the same version wherever `PATH` points.
+priv fn self_path() -> str needs { std.sys.Fs } { try { std.sys.Fs.read_link("/proc/self/exe")? } catch { std.sys.IoError { .. } => "drain" } }
+
 pub fn main() -> u8 {
     provide {
         std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess,
@@ -157,7 +260,11 @@ pub fn main() -> u8 {
     } {
         let words: Vec<str> = std.os.args()
         match read_args(words.view_of()) {
-            .Run { args } => if args.clean { clean(args) } else { look(args) },
+            .Run { args } => match args.task {
+                .Look => look(args),
+                .Clean => clean(args),
+                .AfterMerge => after_merge(),
+            },
             .Say { text } => { say(text.trim_start()); 0 },
             .Bad { why } => { std.sys.Stdio.eprintln("drain: $why; see drain --help"); 2 },
         }

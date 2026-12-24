@@ -10,10 +10,15 @@ priv const SPLIT_DEPTH: u64 = 3
 priv const DIRENT_CHUNK: u64 = 65_536
 priv const GIT_AT_ONCE: u64 = 8
 
-/// Runs `git` in `dir`, without taking its locks: an agent may be using the same repository.
+/// Runs `git` in `dir`, without taking its locks: an agent may be using the same repository. A git
+/// hook starts with variables that name the repository it runs for; those must not reach this one.
 priv fn git(dir: str, args: [str]) -> std.sys.Command {
-    let cmd: std.sys.Command = std.sys.command("git")
-    cmd.args = ["--no-optional-locks", "-C", dir.clone()]
+    let cmd: std.sys.Command = std.sys.command("env")
+    for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY"] {
+        cmd.args.push("-u")
+        cmd.args.push(name.clone())
+    }
+    for a in ["git", "--no-optional-locks", "-C", dir.clone()] { cmd.args.push(a.clone()) }
     for a in args { cmd.args.push(a.clone()) }
     cmd
 }
@@ -77,7 +82,83 @@ pub fn ask_git(mut list: Vec<Checkout>) needs { std.sys.Process } {
     for i in 0..list.len() {
         list[i].changes = if got[3 * i] is .Some(t) { .Some(count_changes(t)) } else { .None }
         list[i].commits = if got[3 * i + 1] is .Some(t) { try { .Some(std.num.parse_u64(t.trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None } } else { .None }
+        list[i].merged = !list[i].main && list[i].changes == .Some(0) && in_main(list[i].path)
         list[i].last = if got[3 * i + 2] is .Some(t) { try { std.num.parse_i64(t.trim())? } catch { std.Malformed { .. } => 0, std.Overflow { .. } => 0 } } else { 0 }
+    }
+}
+
+priv const MAIN_BRANCHES: [str; 5] = ["refs/heads/main", "refs/heads/master", "refs/remotes/origin/HEAD", "refs/remotes/origin/main", "refs/remotes/origin/master"]
+/// A branch that changed more files than this is not compared file by file.
+priv const MAX_COMPARED: u64 = 2_000
+
+/// Whether a main branch, here or on the remote, has everything committed in this checkout: the
+/// commits themselves, or, after a squash, every file the branch changed just as the branch left it.
+priv fn in_main(checkout: str) -> bool needs { std.sys.Process } {
+    let one = run_all([git(checkout, ["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes/origin"])])
+    let .Some(refs) = one[0] else { return false }
+    for r in refs.split("\n") {
+        let main: bool = false
+        for m in MAIN_BRANCHES { if m == r { main = true } }
+        if !main { continue }
+        let got = run_all([git(checkout, ["merge-base", "--is-ancestor", "HEAD", r.clone()]), git(checkout, ["diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", "$r...HEAD"])])
+        if got[0] is .Some(_) { return true }
+        let .Some(names) = got[1] else { continue }
+        let same: Vec<str> = ["diff", "--no-ext-diff", "--no-renames", "--quiet", r.clone(), "HEAD", "--"]
+        let before: u64 = same.len()
+        for n in names.split("\0") { if n.len() > 0 { same.push(":(literal)$n") } }
+        if same.len() == before || same.len() > before + MAX_COMPARED { continue }
+        if run_all([git(checkout, same.view_of())])[0] is .Some(_) { return true }
+    }
+    false
+}
+
+/// Whether something was ever committed in this checkout. A worktree made a minute ago has all its
+/// commits in the main branch too, but its work is still to come.
+pub fn had_work(checkout: str) -> bool needs { std.sys.Process } {
+    let .Some(log) = run_all([git(checkout, ["reflog", "show", "--format=%gs", "HEAD"])])[0] else { return false }
+    for line in log.split("\n") { if line.starts_with("commit") { return true } }
+    false
+}
+
+/// Folders below home, or the other places, that are searched for projects.
+priv const SEARCH_DEPTH: u64 = 5
+
+/// Every project and every loose cargo folder on this computer that belongs to this person: under
+/// the home folder, without its hidden folders, and in the two places where temporary builds go.
+pub fn find_everything(home: str, temp: str) -> Vec<Checkout> needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let projects: Vec<str> = []
+    let loose: Vec<str> = []
+    roam(home, 0, mut projects, mut loose)
+    for place in [std.path.join(home, ".cache"), temp.clone()] { roam(place, 2, mut projects, mut loose) }
+    let out: Vec<Checkout> = find_checkouts(projects.view_of())
+    let seen: Set<str> = Set.new<str>()
+    for l in loose { if seen.insert(l.clone()) && is_loose(l) { out.push(loose_one(l)) } }
+    out
+}
+
+pub fn loose_one(path: str) -> Checkout { Checkout { path: path.clone(), loose: true } }
+
+priv fn roam(dir: str, depth: u64, mut projects: Vec<str>, mut loose: Vec<str>) needs { std.sys.Fs, std.os.Libc } {
+    if is_there(std.path.join(dir, ".git")) { projects.push(dir.clone()); return }
+    if is_there(std.path.join(dir, ".rustc_info.json")) { loose.push(dir.clone()); return }
+    if depth >= SEARCH_DEPTH { return }
+    for e in list_dir(dir) {
+        if e.kind is .Dir && !e.name.starts_with(".") && e.name != "node_modules" { roam(std.path.join(dir, e.name), depth + 1, mut projects, mut loose) }
+    }
+}
+
+/// A folder that cargo made and that is in no project. Without git to say it is ignored, cargo's
+/// own words in the mark have to be there.
+pub fn is_loose(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !is_folder(path) || !is_there(std.path.join(path, ".rustc_info.json")) { return false }
+    let tag: str = try { std.sys.Fs.read_text(std.path.join(path, "CACHEDIR.TAG"))? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    if !tag.starts_with("Signature: 8a477f597d28d172789f06886806bc55") || !tag.contains("created by cargo") { return false }
+    let up: str = path.clone()
+    loop {
+        if is_there(std.path.join(up, ".git")) { return false }
+        let next: str = std.path.parent(up) ?? "/"
+        if next == up || up == "/" { return true }
+        up = next
     }
 }
 
@@ -128,23 +209,24 @@ pub fn find_builds(checkout: str) -> Vec<str> needs { std.sys.Fs, std.os.Libc, s
 priv struct Part { build: u64, path: std.bytes.Bytes, deep: bool }
 
 /// Space taken, with files that have several names apart, so that each counts once.
-priv struct Measured { build: u64, bytes: u64, linked: Vec<(u64, u64, u64)> }
+priv struct Measured { build: u64, bytes: u64, used: i64, linked: Vec<(u64, u64, u64)> }
 
-/// Space on disk of each of `paths`.
-pub fn measure(paths: [str]) -> Vec<u64> needs { std.tasks.Tasks, std.os.Libc } {
+/// Space on disk of each of `paths`, and when it last changed.
+pub fn measure(paths: [str]) -> Vec<Build> needs { std.tasks.Tasks, std.os.Libc } {
     let parts: Vec<Part> = []
     for i in 0..paths.len {
         let raw: std.bytes.Bytes = std.bytes.Bytes.new()
         raw.push_str(paths[i])
         split(i, raw, 0, mut parts)
     }
-    let out: Vec<u64> = []
+    let out: Vec<Build> = []
     let seen: Set<(u64, u64, u64)> = Set.new<(u64, u64, u64)>()
-    for _p in paths { out.push(0) }
+    for p in paths { out.push(Build { path: p.clone() }) }
     let done: Vec<Measured> = std.tasks.par_map_dynamic(parts.view_of(), 1) { p => weigh(p) }
     for m in done {
-        out[m.build] += m.bytes
-        for (dev, inode, bytes) in m.linked { if seen.insert((m.build, dev, inode)) { out[m.build] += bytes } }
+        out[m.build].bytes += m.bytes
+        out[m.build].used = std.num.max(out[m.build].used, m.used)
+        for (dev, inode, bytes) in m.linked { if seen.insert((m.build, dev, inode)) { out[m.build].bytes += bytes } }
     }
     out
 }
@@ -165,6 +247,7 @@ priv fn weigh(p: Part) -> Measured needs { std.os.Libc } {
         let dir: std.bytes.Bytes = subs.pop() ?? std.bytes.Bytes.new()
         let more: Measured = scan(dir, mut subs)
         m.bytes += more.bytes
+        m.used = std.num.max(m.used, more.used)
         for l in more.linked { m.linked.push(l) }
     }
     m
@@ -173,7 +256,7 @@ priv fn weigh(p: Part) -> Measured needs { std.os.Libc } {
 /// Adds up the files directly in `dir`, and lists the folders in it. What cannot be read counts
 /// as nothing.
 priv fn scan(dir: std.bytes.Bytes, mut subs: Vec<std.bytes.Bytes>) -> Measured needs { std.os.Libc } {
-    let m: Measured = Measured { build: 0, bytes: 0, linked: [] }
+    let m: Measured = Measured { build: 0, bytes: 0, used: 0, linked: [] }
     try {
         let fd: std.os.DirFd = std.os.DirFd.open_dir_nofollow_bytes(dir.view_of())?
         defer std.os.DirFd.close_quiet(move fd)
@@ -190,26 +273,43 @@ priv fn scan(dir: std.bytes.Bytes, mut subs: Vec<std.bytes.Bytes>) -> Measured n
                 subs.push(sub)
             }
             let bytes: u64 = std.sys.stat_blocks(st).to_u64() * 512
+            m.used = std.num.max(m.used, meta.modified.ns / 1_000_000_000)
             if std.sys.stat_nlink(st) > 1 && !(meta.kind is .Dir) { m.linked.push((meta.dev, meta.inode, bytes)) } else { m.bytes += bytes }
         }
     } catch { std.os.Errno { .. } => {} }
     m
 }
 
+/// A program and where it works.
+pub struct Running { pid: str, exe: str, cwd: str }
+
+/// Every program of this person. Only Linux has `/proc`; elsewhere this is empty.
+pub fn running() -> Vec<Running> needs { std.sys.Fs } {
+    let out: Vec<Running> = []
+    for e in list_dir("/proc") {
+        if e.name.len() == 0 || e.name.byte(0) < '0' || e.name.byte(0) > '9' { continue }
+        let r: Running = Running { pid: e.name.clone(), exe: link("/proc/${e.name}/exe"), cwd: link("/proc/${e.name}/cwd") }
+        if r.cwd.len() > 0 { out.push(r) }
+    }
+    out
+}
+
+/// What works in this checkout: an agent, an editor or a shell.
+pub fn occupied(checkout: str, programs: [Running]) -> Option<str> {
+    for r in programs { if within(r.cwd, checkout) { return .Some("${std.path.file_name(r.exe) ?? "a program"} (process ${r.pid}) is working there") } }
+    .None
+}
+
 /// Why `build` must stay for now, if it must: cargo is building in it, or something runs from it.
-pub fn in_use(build: str) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
-    if (std.path.file_name(build) ?? "") == "target" && cargo_holds(build, 0) { return .Some("cargo is building in it") }
+pub fn in_use(build: str, programs: [Running]) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    if (std.path.file_name(build) ?? "") != "node_modules" && cargo_holds(build, 0) { return .Some("cargo is building in it") }
     let real: str = try { std.sys.Fs.resolve(build)? } catch { std.sys.IoError { .. } => build.clone() }
     let home: str = std.path.parent(real) ?? "/"
     let node: bool = (std.path.file_name(real) ?? "") == "node_modules"
-    // Only Linux has /proc; elsewhere this finds nothing.
-    for e in list_dir("/proc") {
-        if e.name.len() == 0 || e.name.byte(0) < '0' || e.name.byte(0) > '9' { continue }
-        let exe: str = link("/proc/${e.name}/exe")
-        let cwd: str = link("/proc/${e.name}/cwd")
-        let who: str = std.path.file_name(exe) ?? "a program"
-        if within(exe, real) || within(cwd, real) { return .Some("$who (process ${e.name}) is running in it") }
-        if node && (who == "node" || who == "bun" || who == "deno") && within(cwd, home) { return .Some("$who (process ${e.name}) is running beside it") }
+    for r in programs {
+        let who: str = std.path.file_name(r.exe) ?? "a program"
+        if within(r.exe, real) || within(r.cwd, real) { return .Some("$who (process ${r.pid}) is running in it") }
+        if node && (who == "node" || who == "bun" || who == "deno") && within(r.cwd, home) { return .Some("$who (process ${r.pid}) is running beside it") }
     }
     .None
 }
@@ -292,13 +392,25 @@ priv fn remove_batch(b: Batch) -> u64 needs { std.os.Libc } {
     b.bytes
 }
 
-/// Removes one build folder of `checkout`, or says why not. Everything is checked again first.
-/// `tell` hears how many percent is done.
-pub fn remove_build(checkout: str, build: str, tell: |u64| -> ()) -> Option<str> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks } {
-    if !within(build, checkout) || build.len() <= checkout.len() { return .Some("it is not inside the checkout") }
-    if !looks_built(build) { return .Some("it no longer looks like a build folder") }
-    if only_ignored(checkout, [build.clone()]).len() != 1 { return .Some("git does not ignore it") }
-    if in_use(build) is .Some(why) { return .Some(why) }
+/// Removes one build folder of `c`, or says why not. Everything is checked again first, and with
+/// `finished` also that the worktree still is, with nobody working in it. `tell` hears how many
+/// percent is done.
+pub fn remove_build(c: Checkout, build: str, finished: bool, tell: |u64| -> ()) -> Option<str> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks } {
+    if c.loose {
+        if build != c.path || !is_loose(build) { return .Some("it no longer looks like a build folder") }
+    } else {
+        if !within(build, c.path) || build.len() <= c.path.len() { return .Some("it is not inside the checkout") }
+        if !looks_built(build) { return .Some("it no longer looks like a build folder") }
+        if only_ignored(c.path, [build.clone()]).len() != 1 { return .Some("git does not ignore it") }
+    }
+    let programs: Vec<Running> = running()
+    if in_use(build, programs.view_of()) is .Some(why) { return .Some(why) }
+    if finished {
+        if occupied(c.path, programs.view_of()) is .Some(why) { return .Some(why) }
+        let again: Vec<Checkout> = [c.clone()]
+        ask_git(mut again)
+        if !again[0].finished() { return .Some("its work is not all merged") }
+    }
     tell(0)
     let raw: std.bytes.Bytes = std.bytes.Bytes.new()
     raw.push_str(build)

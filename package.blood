@@ -1,7 +1,7 @@
 /// `drain`: finds the build folders that agents and worktrees leave behind, and clears them safely.
 Package {
     name: "drain"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "drain.main"
     ffi: Ffi { symbols: [] }
 }

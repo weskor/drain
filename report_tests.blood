@@ -16,13 +16,22 @@ test "changes" {
     assert count_changes("R  new\0old name\0?? x\0") == 2
 }
 
-test "only a clean worktree with nothing of its own is finished" {
-    assert Checkout { changes: .Some(0), commits: .Some(0) }.finished()
-    assert !Checkout { main: true, changes: .Some(0), commits: .Some(0) }.finished()
-    assert !Checkout { changes: .Some(1), commits: .Some(0) }.finished()
-    assert !Checkout { changes: .Some(0), commits: .Some(1) }.finished()
-    assert !Checkout { changes: .None, commits: .Some(0) }.finished()
-    assert !Checkout { changes: .Some(0), commits: .None }.finished()
+test "only a clean and merged worktree is finished" {
+    assert Checkout { changes: .Some(0), merged: true }.finished()
+    assert !Checkout { main: true, changes: .Some(0), merged: true }.finished()
+    assert !Checkout { changes: .Some(1), merged: true }.finished()
+    assert !Checkout { changes: .Some(0) }.finished()
+    assert !Checkout { changes: .None, merged: true }.finished()
+}
+
+test "what is suggested" {
+    let day: i64 = 86_400
+    let old: Vec<Build> = [Build { path: "/t", bytes: 5, used: 10 * day }]
+    assert advice(Checkout { builds: old.clone() }, 30 * day, 14) == .Some("not built for 20 days")
+    assert advice(Checkout { builds: old.clone() }, 20 * day, 14) == .None
+    assert advice(Checkout { builds: old.clone(), changes: .Some(0), merged: true }, 10 * day, 14) == .Some("merged")
+    assert advice(Checkout { builds: old.clone(), changes: .Some(0), merged: true, busy: "omp" }, 90 * day, 14) == .None
+    assert advice(Checkout { changes: .Some(0), merged: true }, 90 * day, 14) == .None
 }
 
 test "words" {

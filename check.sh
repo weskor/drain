@@ -4,5 +4,6 @@ set -eu
 cd "$(dirname "$0")"
 blood check
 blood test
+rm -f drain
 blood build -o drain
 python3 tests/e2e.py ./drain

@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 DRAIN = os.path.abspath(sys.argv[1] if len(sys.argv) > 1 else "./drain")
 ENV = {**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+TAG = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n"
 tests = []
 def test(f): tests.append(f); return f
 def eq(a, b): assert a == b, f"{a!r} != {b!r}"
@@ -20,7 +21,7 @@ def put(path, data="x"):
 
 def cargo(d, name="target"):
     """A cargo target folder with something in it."""
-    t = os.path.join(d, name); put(t + "/CACHEDIR.TAG"); put(t + "/debug/.cargo-lock", ""); put(t + "/debug/deps/lib.rlib", "y" * 50_000); return t
+    t = os.path.join(d, name); put(t + "/CACHEDIR.TAG", TAG); put(t + "/.rustc_info.json"); put(t + "/debug/.cargo-lock", ""); put(t + "/debug/deps/lib.rlib", "y" * 50_000); return t
 
 class Lab:
     def __enter__(self): self.dir = os.path.realpath(tempfile.mkdtemp(prefix="drain-test-")); return self
@@ -30,11 +31,11 @@ class Lab:
         put(d + "/.gitignore", ignore); put(d + "/src/main.rs", "code"); git(d, "add", "-A"); git(d, "commit", "-qm", "first"); return d
     def run(self, *a, **k):
         # A session of its own has no terminal to ask on.
-        r = subprocess.run([DRAIN, *a], cwd=k.pop("cwd", self.dir), capture_output=True, text=True, timeout=30, start_new_session=True, env={**ENV, "HOME": self.dir}, **k)
+        r = subprocess.run([DRAIN, *a], cwd=k.pop("cwd", self.dir), capture_output=True, text=True, timeout=30, start_new_session=True, env={**ENV, "HOME": self.dir, "DRAIN_TEMP": self.dir + "/temp", "XDG_STATE_HOME": self.dir + "/state"}, **k)
         return r.returncode, r.stdout, r.stderr
     def asked(self, answer, *a):
         pid, fd = pty.fork()
-        if pid == 0: os.chdir(self.dir); os.execve(DRAIN, [DRAIN, *a], {**ENV, "HOME": self.dir})
+        if pid == 0: os.chdir(self.dir); os.execve(DRAIN, [DRAIN, *a], {**ENV, "HOME": self.dir, "DRAIN_TEMP": self.dir + "/temp", "XDG_STATE_HOME": self.dir + "/state"})
         out = b""; sent = False; end = time.time() + 15
         while time.time() < end:
             if select.select([fd], [], [], .1)[0]:
@@ -49,7 +50,7 @@ class Lab:
 def looking_changes_nothing():
     with Lab() as l:
         d = l.project(); cargo(d); before = os.stat(d + "/.git/index").st_mtime_ns; os.utime(d + "/src/main.rs")
-        rc, out, err = l.run(); eq((rc, err), (0, "")); assert "~/one" in out and "project" in out, out
+        rc, out, err = l.run("."); eq((rc, err), (0, "")); assert "~/one" in out and "project" in out, out
         assert there(d, "target/debug/deps/lib.rlib"); eq(os.stat(d + "/.git/index").st_mtime_ns, before)
 
 @test
@@ -138,7 +139,7 @@ def one_wrong_name_stops_everything():
     with Lab() as l:
         d = l.project("a"); cargo(d); os.mkdir(l.dir + "/plain")
         for bad in ("nope", "plain", ".", "a/src", "a/target"): rc, _, err = l.run("clean", "-y", "a", bad); eq(rc, 2); assert "nothing was removed" in err and there(d, "target"), bad
-        for words in (["clean"], ["--what"], ["--yes"], ["clean", "--finished", "a"], ["clean", ""]): eq(l.run(*words)[0], 2)
+        for words in (["clean", "--yes"], ["--days", "x"], ["--days"], ["clean", "--paths", "a"], ["--what"], ["--yes"], ["clean", ""]): eq(l.run(*words)[0], 2)
         assert there(d, "target")
 
 @test
@@ -157,10 +158,78 @@ def sizes_match_du():
         os.sync(); kb = int(subprocess.run(["du", "-sk", t], capture_output=True, text=True).stdout.split()[0]); out = l.run("clean", "a")[1].split()
         shown = float(out[0]) * {"kB": 1e3, "MB": 1e6}[out[1]]; assert abs(shown - kb * 1024) <= max(100_000 if out[1] == "MB" else 1000, .02 * kb * 1024), (out[:2], kb)
 
+def age(t, days):
+    """Makes everything in `t` look as if it was built `days` ago."""
+    at = time.time() - days * 86400
+    for r, ds, fs in os.walk(t, topdown=False):
+        for n in fs + ds: os.utime(os.path.join(r, n), (at, at), follow_symlinks=False)
+    os.utime(t, (at, at))
+
+def merged(l, d, name, how="merge"):
+    """A worktree whose one commit went into main."""
+    w = os.path.join(l.dir, "away", name); git(d, "worktree", "add", "-q", "-b", name, w); put(f"{w}/{name}.rs", name); git(w, "add", "-A"); git(w, "commit", "-qm", name); cargo(w)
+    if how == "merge": git(d, "merge", "-q", name)
+    if how == "squash": git(d, "merge", "-q", "--squash", name); git(d, "commit", "-qm", "squashed " + name)
+    return w
+
+def wait_gone(path):
+    end = time.time() + 10
+    while there(path) and time.time() < end: time.sleep(.05)
+    assert not there(path), path
+
+@test
+def it_suggests_and_clears_what_it_suggested():
+    with Lab() as l:
+        old = l.project("code/deep/old"); age(cargo(old), 40); new = l.project("code/new"); cargo(new); done = merged(l, new, "done"); l.project("code/none")
+        loose = cargo(l.dir + "/.cache", "spare-target"); age(loose, 20); tmp = cargo(l.dir + "/temp/x", "tgt"); age(tmp, 20); fresh = cargo(l.dir + "/.cache", "fresh-target")
+        fake = l.dir + "/.cache/fake"; put(fake + "/.rustc_info.json"); put(fake + "/CACHEDIR.TAG", "mine"); age(fake, 99); hidden = l.project(".hidden/p"); age(cargo(hidden), 99)
+        rc, out, err = l.run(); eq((rc, err), (0, "")); row = {x.split("~/")[1]: x for x in out.splitlines() if "~/" in x}
+        eq(set(row), {"code/deep/old", "away/done", ".cache/spare-target", "temp/x/tgt"}); assert "not built for 40 days" in row["code/deep/old"] and "merged" in row["away/done"] and "in 2 places" in out, out
+        assert "code/deep/old" not in l.run("--days", "41")[1]
+        eq(l.run("clean")[0], 130); assert there(loose) and there(old, "target")                        # no terminal, so no
+        rc, out = l.asked(b"n\n", "clean"); eq(rc, 130); assert there(loose) and there(old, "target")
+        rc, out = l.asked(b"y\n", "clean"); assert rc == 0, out
+        for gone in (old + "/target", done + "/target", loose, tmp): assert not there(gone), gone
+        for kept in (new + "/target", fresh, fake, hidden + "/target", old + "/src/main.rs", done + "/done.rs"): assert there(kept), kept
+        assert "Nothing to suggest" in l.run()[1]
+
+@test
+def loose_folders_need_cargos_own_mark():
+    with Lab() as l:
+        a = cargo(l.dir + "/x", "tgt"); eq(l.run("clean", "-y", a)[0], 0); assert not there(a)
+        b = cargo(l.dir + "/x", "tgt"); put(b + "/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n# by someone else"); eq(l.run("clean", "-y", b)[0], 2); assert there(b, "debug")
+        d = l.project("p", ignore=""); c = cargo(d, "tgt"); eq(l.run("clean", "-y", c)[0], 2); assert there(c, "debug")
+
+@test
+def merged_means_merged():
+    with Lab() as l:
+        d = l.project("one"); names = {}
+        for n, how in (("plain", "merge"), ("squashed", "squash"), ("open", "no"), ("undone", "squash")): names[n] = merged(l, d, n, how)
+        git(d, "rm", "-q", "undone.rs"); git(d, "commit", "-qm", "take it back")
+        dirty = merged(l, d, "dirty"); put(dirty + "/dirty.rs", "more")
+        eq(set(l.run("--finished", "--paths", "one")[1].split()), {names["plain"], names["squashed"]})
+
+@test
+def a_merge_clears_the_merged_worktrees():
+    with Lab() as l:
+        d = l.project("one"); cargo(d); conf = l.dir + "/gitconfig"; fresh = l.dir + "/away/fresh"; done = merged(l, d, "done", "no"); squashed = merged(l, d, "squashed", "squash"); still = merged(l, d, "still", "no"); busy = merged(l, d, "busy", "squash")
+        git(d, "worktree", "add", "-q", "-b", "fresh", fresh); cargo(fresh)                             # made just now: its work is still to come
+        put(d + "/hooks/post-merge", "#!/bin/sh\necho own > ran\n"); os.chmod(d + "/hooks/post-merge", 0o755); git(d, "config", "core.hooksPath", "hooks")
+        if tuple(map(int, subprocess.run(["git", "version"], capture_output=True, text=True).stdout.split()[2].split(".")[:2])) < (2, 54): return
+        env = {**ENV, "HOME": l.dir, "DRAIN_TEMP": l.dir + "/temp", "XDG_STATE_HOME": l.dir + "/state", "GIT_CONFIG_GLOBAL": conf}
+        put(conf, f'[user]\nname=t\nemail=t@t\n[hook "drain"]\nevent=post-merge\ncommand={DRAIN} after-merge\n')
+        p = subprocess.Popen(["sleep", "30"], cwd=busy)
+        try:
+            r = subprocess.run(["git", "merge", "-q", "--no-edit", "done"], cwd=d, env=env, capture_output=True, text=True, timeout=20); eq(r.returncode, 0); assert "~/away/done" in r.stderr and "~/away/squashed" in r.stderr, r.stderr
+            wait_gone(done + "/target"); wait_gone(squashed + "/target"); time.sleep(.3)
+        finally: p.kill(); p.wait()
+        for kept in (d, still, busy, fresh): assert there(kept, "target/debug/deps/lib.rlib"), kept
+        assert there(d, "ran") and there(done, "done.rs") and "Removed" in open(l.dir + "/state/drain/log").read(); eq(git(d, "status", "--porcelain", "done.rs"), "")
+
 @test
 def odd_names():
     with Lab() as l:
-        d = l.project("a b\n\x1b[31mc"); cargo(d); rc, out, _ = l.run(); eq(rc, 0); assert "\x1b" not in out and "a b??[31mc" in out, out
+        d = l.project("a b\n\x1b[31mc"); cargo(d); rc, out, _ = l.run("."); eq(rc, 0); assert "\x1b" not in out and "a b??[31mc" in out, out
         eq(l.run("clean", "-y", d)[0], 0); assert not there(d, "target")
 
 def one(t):

@@ -7,6 +7,8 @@ pub struct Build {
     pub path: str = "",
     /// Space it takes on disk.
     pub bytes: u64 = 0,
+    /// When anything in it last changed, in seconds.
+    pub used: i64 = 0,
 }
 
 /// A project folder or one of its git worktrees.
@@ -14,10 +16,16 @@ pub struct Checkout {
     pub path: str = "",
     /// The project's own folder, not a worktree of it.
     pub main: bool = false,
+    /// Not a checkout but a cargo folder on its own, outside any project; `builds` holds just it.
+    pub loose: bool = false,
     /// Files changed or added and not committed; `None` when git could not say.
     pub changes: Option<u64> = .None,
     /// Commits that are in no remote branch and not in `main` or `master`.
     pub commits: Option<u64> = .None,
+    /// Whether the main branch has everything that was committed here.
+    pub merged: bool = false,
+    /// What is running here, when something is.
+    pub busy: str = "",
     /// When the last commit was made, in seconds; `0` when there is none.
     pub last: i64 = 0,
     pub builds: Vec<Build> = [],
@@ -29,8 +37,45 @@ pub fn Checkout.bytes(c: Checkout) -> u64 {
     sum
 }
 
-/// A worktree whose work is all somewhere else too. Anything git could not say counts as no.
-pub fn Checkout.finished(c: Checkout) -> bool { !c.main && c.changes == .Some(0) && c.commits == .Some(0) }
+/// A worktree whose work is all in the main branch. Anything git could not say counts as no.
+pub fn Checkout.finished(c: Checkout) -> bool { !c.main && !c.loose && c.changes == .Some(0) && c.merged }
+
+/// When something was last built here.
+pub fn Checkout.used(c: Checkout) -> i64 {
+    let at: i64 = 0
+    for b in c.builds { at = std.num.max(at, b.used) }
+    at
+}
+
+/// Why the build folders here can go, if they can: the work is merged, or nothing was built for
+/// `days`. Removing one costs no more than a slow next build, but that is still a cost.
+pub fn advice(c: Checkout, now: i64, days: i64) -> Option<str> {
+    if c.builds.len() == 0 || c.busy.len() > 0 { return .None }
+    if c.finished() { return .Some("merged") }
+    let idle: i64 = (now - c.used()) / 86_400
+    if idle >= days { .Some("not built for $idle days") } else { .None }
+}
+
+/// The suggestions, the biggest first, and what was left out.
+pub fn suggestions(list: [Checkout], home: str, now: i64, days: i64) -> str {
+    let out: str = ""
+    let total: u64 = 0
+    let kept: u64 = 0
+    let kept_count: u64 = 0
+    let wide: u64 = 3
+    for c in list { if advice(c, now, days) is .Some(why) { wide = std.num.max(wide, why.len()) } }
+    for c in list {
+        if c.builds.len() == 0 { continue }
+        let .Some(why) = advice(c, now, days) else { kept += c.bytes(); kept_count += 1; continue }
+        if total == 0 { out.push("${pad("SIZE", 8)}${pad("WHY", wide + 2)}WHERE\n") }
+        total += c.bytes()
+        out.push("${pad(size_text(c.bytes()), 8)}${pad(why, wide + 2)}${path_text(c.path, home)}\n")
+    }
+    if total == 0 { out.push("Nothing to suggest.") } else { out.push("\nThese build folders can go: up to ${size_text(total)}. To remove them: drain clean") }
+    out.push("\n")
+    if kept_count > 0 { out.push("Left out, in use or built in the last $days days: ${size_text(kept)} in $kept_count ${if kept_count == 1 { "place" } else { "places" }}.\n") }
+    out
+}
 
 /// The worktrees in `git worktree list --porcelain -z`, the project's own folder first. Bare
 /// repositories have no files and are left out, and so are worktrees whose folder is gone.
@@ -86,13 +131,14 @@ pub fn age_text(last: i64, now: i64) -> str {
 }
 
 pub fn state_text(c: Checkout) -> str {
+    if c.loose { return "outside a project" }
     let .Some(changes) = c.changes else { return "unknown" }
     let .Some(commits) = c.commits else { return "unknown" }
     if c.finished() { return "finished" }
     let parts: Vec<str> = []
     if commits > 0 { parts.push("$commits ${if commits == 1 { "commit" } else { "commits" }} only here") }
     if changes > 0 { parts.push("$changes uncommitted") }
-    if parts.len() == 0 { "project" } else { std.text.join(parts, ", ") }
+    if parts.len() == 0 { if c.main { "project" } else { "pushed, not merged" } } else { std.text.join(parts, ", ") }
 }
 
 /// A path as shown to a person: the home folder as `~`, and nothing that could steer a terminal.
