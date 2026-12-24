@@ -229,7 +229,7 @@ def a_merge_clears_the_merged_worktrees():
 class Term:
     """`drain clean` in a real terminal: a tmux of its own."""
     def __init__(self, lab, args="clean", cols=90, rows=16):
-        self.sock = os.path.basename(lab.dir); self.rc = lab.dir + "/rc"; put(lab.dir + "/go.sh", f"echo above\n{shlex.quote(DRAIN)} {args}\necho $? > {self.rc}.tmp; mv {self.rc}.tmp {self.rc}\nstty -a | grep -ow -e '-*echo' ; exec sleep 60\n")
+        self.sock = f"{os.path.basename(lab.dir)}-{time.monotonic_ns()}"; self.rc = lab.dir + "/rc"; put(lab.dir + "/go.sh", f"echo above\n{shlex.quote(DRAIN)} {args}\necho $? > {self.rc}.tmp; mv {self.rc}.tmp {self.rc}\nstty -a | grep -ow -e '-*echo' ; exec sleep 60\n")
         env = {**ENV, "HOME": lab.dir, "DRAIN_TEMP": lab.dir + "/temp"}; env.pop("TMUX", None)
         subprocess.run(["tmux", "-L", self.sock, "-f", "/dev/null", "new-session", "-d", "-x", str(cols), "-y", str(rows), "-c", lab.dir, "sh go.sh"], env=env, check=True)
     def __enter__(self): return self
