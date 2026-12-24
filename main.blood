@@ -1,0 +1,155 @@
+/// `drain`: shows the build folders in your projects and git worktrees, and clears the ones you name.
+/// Exit codes: `0` done, `1` something was left in place, `2` a wrong command, `130` you said no.
+namespace drain
+
+pub const VERSION: str = "0.1.0"
+
+pub const HELP: str = """
+drain - clear out the build folders that agents and worktrees leave behind
+
+Usage: drain [FOLDER...]           show them; changes nothing
+       drain clean CHECKOUT...     remove the build folders in these, after asking
+
+FOLDER is a project, or a folder of projects (default: the current folder). Git worktrees are
+found wherever they are. A build folder is a cargo target or a node_modules that git ignores.
+
+      --finished    only worktrees whose work is all committed and also in main or a remote
+      --paths       print only the paths, for other programs
+  -y, --yes         with clean: do not ask
+  -h, --help        this text
+      --version     the version
+
+drain never removes code, commits or worktrees. It leaves a build folder alone while cargo is
+building in it or a program runs from it.
+"""
+
+pub struct Args {
+    clean: bool = false,
+    yes: bool = false,
+    finished: bool = false,
+    paths: bool = false,
+    names: Vec<str> = [],
+}
+
+pub enum Ask {
+    Run { args: Args },
+    Say { text: str },
+    Bad { why: str },
+}
+
+pub fn read_args(words: [str]) -> Ask {
+    let a: Args = Args {}
+    let plain: bool = false
+    for i in 0..words.len {
+        let w: str = words[i].clone()
+        if plain || !w.starts_with("-") || w == "-" {
+            if i == 0 && w == "clean" { a.clean = true } else if w.len() == 0 { return .Bad { why: "a folder has no name" } } else { a.names.push(w) }
+        }
+        else if w == "--" { plain = true }
+        else if w == "-h" || w == "--help" { return .Say { text: HELP } }
+        else if w == "--version" { return .Say { text: "drain $VERSION\n" } }
+        else if w == "-y" || w == "--yes" { a.yes = true }
+        else if w == "--finished" { a.finished = true }
+        else if w == "--paths" { a.paths = true }
+        else { return .Bad { why: "unknown option $w" } }
+    }
+    if a.clean && a.names.len() == 0 { return .Bad { why: "clean needs the checkouts to clear" } }
+    if a.clean && (a.finished || a.paths) { return .Bad { why: "--finished and --paths are for looking, not for clean" } }
+    if !a.clean && a.yes { return .Bad { why: "--yes is only for clean" } }
+    .Run { args: a }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(text)? } catch { std.sys.IoError { .. } => {} } }
+
+/// A note for a person who is waiting; not for a file or another program.
+priv fn note(text: str) needs { std.sys.Stdio } { if std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln(text) } }
+
+priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
+
+/// Finds and measures the build folders of every checkout in `list`.
+priv fn fill(mut list: Vec<Checkout>) needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Stdio } {
+    let paths: Vec<str> = []
+    let owner: Vec<u64> = []
+    for i in 0..list.len() { for b in find_builds(list[i].path) { paths.push(b.clone()); owner.push(i) } }
+    if paths.len() > 0 { note("Measuring ${paths.len()} build ${if paths.len() == 1 { "folder" } else { "folders" }}...") }
+    let sizes: Vec<u64> = measure(paths.view_of())
+    for i in 0..paths.len() { list[owner[i]].builds.push(Build { path: paths[i].clone(), bytes: sizes[i] }) }
+}
+
+priv fn look(a: Args) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let roots: Vec<str> = if a.names.len() > 0 { a.names.clone() } else { ["."] }
+    for r in roots { if !can_open(r) { std.sys.Stdio.eprintln("drain: cannot open ${path_text(r, "")}"); return 2 } }
+    let all: Vec<Checkout> = find_checkouts(roots.view_of())
+    if all.len() == 0 { std.sys.Stdio.eprintln("drain: no git projects here; name a project or a folder that holds some"); return 1 }
+    ask_git(mut all)
+    let list: Vec<Checkout> = []
+    for c in all { if !a.finished || c.finished() { list.push(c.clone()) } }
+    if a.paths {
+        for c in list { if find_builds(c.path).len() > 0 { say("${c.path}\n") } }
+        return 0
+    }
+    fill(mut list)
+    list.sort_by { x, y => if x.bytes() > y.bytes() { .Less } else if x.bytes() < y.bytes() { .Greater } else { .Equal } }
+    say(report(list.view_of(), home(), std.sys.Clock.wall().ns / 1_000_000_000))
+    0
+}
+
+priv fn can_open(path: str) -> bool needs { std.sys.Fs } { try { let _ = std.sys.Fs.list(path)?; true } catch { std.sys.IoError { .. } => false } }
+
+/// Asks on the terminal itself, so it works with a list piped in too. No terminal means no.
+priv fn confirmed(question: str) -> bool needs { std.sys.Fs } {
+    try {
+        let tty: std.os.Fd = std.sys.Fs.open("/dev/tty", .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move tty)
+        let q: Vec<u8> = std.bytes.of_str(question)
+        std.sys.Fs.write_all(tty, q.view_of())?
+        let answer: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_some(tty, mut answer)?
+        answer.len() > 0 && (answer.byte(0) == 'y' || answer.byte(0) == 'Y')
+    } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn has(list: [Checkout], path: str) -> bool {
+    for c in list { if c.path == path { return true } }
+    false
+}
+
+priv fn clean(a: Args) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks, std.sys.Stdio, std.sys.Env } {
+    let list: Vec<Checkout> = []
+    for name in a.names {
+        let real: str = try { std.sys.Fs.resolve(name)? } catch { std.sys.IoError { .. } => "" }
+        let hit: bool = false
+        if real.len() > 0 { for c in find_checkouts([real.clone()]) { if c.path == real { hit = true; if !has(list.view_of(), real) { list.push(c.clone()) }; break } } }
+        if !hit { std.sys.Stdio.eprintln("drain: ${path_text(name, home())} is not a project or worktree; nothing was removed"); return 2 }
+    }
+    fill(mut list)
+    let total: u64 = 0
+    let count: u64 = 0
+    for c in list { for b in c.builds { total += b.bytes; count += 1; say("${size_text(b.bytes)}  ${path_text(b.path, home())}\n") } }
+    if count == 0 { say("Nothing to remove.\n"); return 0 }
+    if !a.yes && !confirmed("Remove ${if count == 1 { "this build folder" } else { "these $count build folders" }}, ${size_text(total)}? [y/N] ") { say("Nothing was removed.\n"); return 130 }
+    let gone: u64 = 0
+    let kept: u64 = 0
+    for c in list {
+        for b in c.builds {
+            if remove_build(c.path, b.path) is .Some(why) { kept += 1; std.sys.Stdio.eprintln("drain: left ${path_text(b.path, home())}: ${path_text(why, home())}") }
+            else { gone += b.bytes }
+        }
+    }
+    say("Removed ${size_text(gone)}.\n")
+    if kept > 0 { 1 } else { 0 }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemStdio, std.sys.SystemProcess,
+        std.sys.Clock.Live, std.os.Libc,
+    } {
+        let words: Vec<str> = std.os.args()
+        match read_args(words.view_of()) {
+            .Run { args } => if args.clean { clean(args) } else { look(args) },
+            .Say { text } => { say(text.trim_start()); 0 },
+            .Bad { why } => { std.sys.Stdio.eprintln("drain: $why; see drain --help"); 2 },
+        }
+    }
+}

@@ -1,0 +1,41 @@
+namespace drain
+
+test "worktrees" {
+    let l = read_worktrees("worktree /a\0HEAD 1\0branch refs/heads/main\0\0worktree /b c\0HEAD 2\0detached\0locked\0\0worktree /gone\0HEAD 3\0prunable gitdir file points to non-existent location\0\0")
+    assert l.len() == 2
+    assert l[0].path == "/a" && l[0].main
+    assert l[1].path == "/b c" && !l[1].main
+    let bare = read_worktrees("worktree /x.git\0bare\0\0worktree /w\0HEAD 1\0detached\0\0")
+    assert bare.len() == 1 && bare[0].path == "/w" && !bare[0].main
+    assert read_worktrees("").len() == 0
+}
+
+test "changes" {
+    assert count_changes("") == 0
+    assert count_changes("?? a\0 M b\0") == 2
+    assert count_changes("R  new\0old name\0?? x\0") == 2
+}
+
+test "only a clean worktree with nothing of its own is finished" {
+    assert Checkout { changes: .Some(0), commits: .Some(0) }.finished()
+    assert !Checkout { main: true, changes: .Some(0), commits: .Some(0) }.finished()
+    assert !Checkout { changes: .Some(1), commits: .Some(0) }.finished()
+    assert !Checkout { changes: .Some(0), commits: .Some(1) }.finished()
+    assert !Checkout { changes: .None, commits: .Some(0) }.finished()
+    assert !Checkout { changes: .Some(0), commits: .None }.finished()
+}
+
+test "words" {
+    assert size_text(0) == "0 B"
+    assert size_text(999) == "999 B"
+    assert size_text(1_500) == "1.5 kB"
+    assert size_text(497_999_000_000) == "497 GB"
+    assert size_text(1_940_000_000_000) == "1.9 TB"
+    assert age_text(0, 100) == "never"
+    assert age_text(1000, 1000 + 86_400) == "yesterday"
+    assert age_text(5000, 1000) == "today"
+    assert state_text(Checkout { changes: .Some(2), commits: .Some(1) }) == "1 commit only here, 2 uncommitted"
+    assert path_text("/home/me/x", "/home/me") == "~/x"
+    assert path_text("/home/meow/x", "/home/me") == "/home/meow/x"
+    assert path_text("/a\x1b[31m", "/h") == "/a?[31m"
+}

@@ -1,0 +1,144 @@
+/// What `drain` knows about each checkout, and how it says it. Nothing here touches the disk, so
+/// tests drive it directly.
+namespace drain
+
+/// A folder that a build made and can make again.
+pub struct Build {
+    pub path: str = "",
+    /// Space it takes on disk.
+    pub bytes: u64 = 0,
+}
+
+/// A project folder or one of its git worktrees.
+pub struct Checkout {
+    pub path: str = "",
+    /// The project's own folder, not a worktree of it.
+    pub main: bool = false,
+    /// Files changed or added and not committed; `None` when git could not say.
+    pub changes: Option<u64> = .None,
+    /// Commits that are in no remote branch and not in `main` or `master`.
+    pub commits: Option<u64> = .None,
+    /// When the last commit was made, in seconds; `0` when there is none.
+    pub last: i64 = 0,
+    pub builds: Vec<Build> = [],
+}
+
+pub fn Checkout.bytes(c: Checkout) -> u64 {
+    let sum: u64 = 0
+    for b in c.builds { sum += b.bytes }
+    sum
+}
+
+/// A worktree whose work is all somewhere else too. Anything git could not say counts as no.
+pub fn Checkout.finished(c: Checkout) -> bool { !c.main && c.changes == .Some(0) && c.commits == .Some(0) }
+
+/// The worktrees in `git worktree list --porcelain -z`, the project's own folder first. Bare
+/// repositories have no files and are left out, and so are worktrees whose folder is gone.
+pub fn read_worktrees(text: str) -> Vec<Checkout> {
+    let out: Vec<Checkout> = []
+    let first: bool = true
+    for record in text.split("\0\0") {
+        let c: Checkout = Checkout { main: first }
+        let skip: bool = false
+        for line in record.split("\0") {
+            if line.starts_with("worktree ") { c.path = "${line[9..line.len()]}" }
+            else if line == "bare" || line == "prunable" || line.starts_with("prunable ") { skip = true }
+        }
+        if c.path.len() == 0 { continue }
+        first = false
+        if !skip { out.push(c) }
+    }
+    out
+}
+
+/// Entries in `git status --porcelain -z`. A rename holds a second name, which is not an entry.
+pub fn count_changes(text: str) -> u64 {
+    let n: u64 = 0
+    let skip: bool = false
+    for entry in text.split("\0") {
+        if skip { skip = false; continue }
+        if entry.len() < 4 { continue }
+        n += 1
+        if entry.byte(0) == 'R' || entry.byte(0) == 'C' || entry.byte(1) == 'R' || entry.byte(1) == 'C' { skip = true }
+    }
+    n
+}
+
+/// `1.5 GB`, in the units disks are sold in.
+pub fn size_text(bytes: u64) -> str {
+    let units: Vec<str> = ["B", "kB", "MB", "GB", "TB"]
+    let unit: u64 = 0
+    let whole: u64 = bytes
+    let rest: u64 = 0
+    while whole >= 1000 && unit + 1 < units.len() {
+        rest = whole % 1000
+        whole = whole / 1000
+        unit += 1
+    }
+    if unit > 0 && whole < 10 { "$whole.${rest / 100} ${units[unit]}" } else { "$whole ${units[unit]}" }
+}
+
+/// How long ago, in whole days.
+pub fn age_text(last: i64, now: i64) -> str {
+    if last == 0 { return "never" }
+    let days: i64 = if now > last { (now - last) / 86_400 } else { 0 }
+    if days == 0 { "today" } else if days == 1 { "yesterday" } else { "$days days ago" }
+}
+
+pub fn state_text(c: Checkout) -> str {
+    let .Some(changes) = c.changes else { return "unknown" }
+    let .Some(commits) = c.commits else { return "unknown" }
+    if c.finished() { return "finished" }
+    let parts: Vec<str> = []
+    if commits > 0 { parts.push("$commits ${if commits == 1 { "commit" } else { "commits" }} only here") }
+    if changes > 0 { parts.push("$changes uncommitted") }
+    if parts.len() == 0 { "project" } else { std.text.join(parts, ", ") }
+}
+
+/// A path as shown to a person: the home folder as `~`, and nothing that could steer a terminal.
+pub fn path_text(path: str, home: str) -> str {
+    let short: str = path.clone()
+    if home.len() > 1 && path.starts_with(home) {
+        if path.len() == home.len() { short = "~" }
+        else if path.byte(home.len()) == '/' { short = "~${path[home.len()..path.len()]}" }
+    }
+    let out: str = ""
+    for c in short.chars() {
+        let v: u32 = c
+        if v < 0x20 || (v >= 0x7F && v < 0xA0) || (v >= 0x202A && v <= 0x202E) || (v >= 0x2066 && v <= 0x2069) { out.push("?") }
+        else { out.push_char(std.text.Char(v)) }
+    }
+    out
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    if n >= width { s.clone() } else { "$s${std.text.repeat(" ", width - n)}" }
+}
+
+/// The whole report, the biggest first. Checkouts with nothing to clear get one line together.
+pub fn report(list: [Checkout], home: str, now: i64) -> str {
+    let out: str = ""
+    let total: u64 = 0
+    let done: u64 = 0
+    let done_count: u64 = 0
+    let empty: u64 = 0
+    let wide: u64 = 5
+    for c in list { if c.builds.len() > 0 { wide = std.num.max(wide, state_text(c).len()) } }
+    for c in list {
+        let bytes: u64 = c.bytes()
+        if c.builds.len() == 0 { empty += 1; continue }
+        if total == 0 { out.push("${pad("SIZE", 8)}${pad("STATE", wide + 2)}${pad("LAST COMMIT", 15)}WHERE\n") }
+        total += bytes
+        if c.finished() { done += bytes; done_count += 1 }
+        out.push("${pad(size_text(bytes), 8)}${pad(state_text(c), wide + 2)}${pad(age_text(c.last, now), 15)}${path_text(c.path, home)}\n")
+    }
+    if out.len() == 0 { return "No build folders found in ${list.len} ${if list.len == 1 { "checkout" } else { "checkouts" }}.\n" }
+    out.push("\n${size_text(total)} in build folders")
+    if done_count > 0 { out.push(", ${size_text(done)} of it in $done_count finished ${if done_count == 1 { "worktree" } else { "worktrees" }}") }
+    out.push(".")
+    if empty > 0 { out.push(" $empty more ${if empty == 1 { "checkout has" } else { "checkouts have" }} none.") }
+    out.push("\n")
+    out
+}
