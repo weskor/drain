@@ -1,0 +1,73 @@
+# Builds the downloads. A tag such as v0.2.0 publishes them; started by hand, or by a pull request
+# that touches this file, it only builds and tests them.
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+  pull_request:
+    paths: [.github/workflows/release.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04 }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      BLOOD_VERSION: 0.0.20
+      BLOOD_CPU: generic # run on older processors too
+      DIR: drain-${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: The tag and the program agree on the version
+        if: github.ref_type == 'tag'
+        run: |
+          grep -qxF "pub const VERSION: str = \"${GITHUB_REF_NAME#v}\"" main.blood
+      - run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Install Blood
+        run: |
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh" -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood test
+      - name: Build
+        run: |
+          mkdir "$DIR"
+          blood build -o "$DIR/drain"
+          chmod 755 "$DIR/drain"
+          cp README.md LICENSE THIRD_PARTY_NOTICES.md "$DIR/"
+          tar -czf "$DIR.tar.gz" "$DIR"
+      - name: Test the download on the oldest supported Linux
+        run: |
+          docker run --rm -v "$PWD:/drain:ro" -e LANG=C.UTF-8 debian:12 sh -ec "
+            apt-get update -qq && apt-get install -y -qq python3 git > /dev/null
+            useradd -m someone
+            mkdir /new && tar -xzf /drain/$DIR.tar.gz -C /new && cd /drain
+            su someone -c 'python3 tests/e2e.py /new/$DIR/drain'"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: drain-*.tar.gz
+          if-no-files-found: error
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - run: sha256sum drain-*.tar.gz > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "drain ${GITHUB_REF_NAME#v}" --notes "See the [README](https://github.com/$GITHUB_REPOSITORY#install) for how to install." drain-*.tar.gz SHA256SUMS
+        env:
+          GH_TOKEN: ${{ github.token }}

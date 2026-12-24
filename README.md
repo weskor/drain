@@ -1,4 +1,13 @@
+<div align="center">
+
 # drain
+
+**Clears out the build folders that coding agents and git worktrees leave behind.**
+
+[![check](https://github.com/weskor/drain/actions/workflows/check.yml/badge.svg)](https://github.com/weskor/drain/actions/workflows/check.yml)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+</div>
 
 Coding agents work in many copies of a project, and every copy gets its own build folder. `drain` looks
 over your computer, suggests which build folders can go, and removes them when you say so. Written in
@@ -33,6 +42,23 @@ To choose with [`bite`](https://github.com/weskor/bite):
 drain --paths | bite -m | xargs -rd '\n' drain clean
 ```
 
+## Install
+
+For Linux with git 2.36 and glibc 2.36 or newer, such as Debian 12, Ubuntu 24.04 or Fedora 37:
+
+```sh
+name=drain-linux-x86_64   # or drain-linux-arm64
+curl -fsSL "https://github.com/weskor/drain/releases/latest/download/$name.tar.gz" | tar -xz
+mkdir -p ~/.local/bin && install -m 755 "$name/drain" ~/.local/bin/
+```
+
+`~/.local/bin` must be in your `PATH`. There is no version for macOS, because `drain` cannot see there
+which programs are still using a folder.
+
+> [!WARNING]
+> `drain` deletes files. It is new, and written in a language that is early pre-alpha. It asks first and
+> is careful about what it takes, but read the list before you say yes.
+
 ## After every merge
 
 Git 2.54 and newer can run `drain` after each merge or pull, in every project, whether you or an agent
@@ -40,7 +66,7 @@ did it. A project's own hooks keep working.
 
 ```sh
 git config --global hook.drain.event post-merge
-git config --global hook.drain.command 'drain after-merge'
+git config --global hook.drain.command '"$HOME/.local/bin/drain" after-merge'
 ```
 
 It does not ask. It clears the build folders of that project's worktrees, and only where something was
@@ -56,7 +82,7 @@ Only build folders: a `target` that cargo made, or a `node_modules` beside a `pa
 ignore the folder and track nothing in it. A cargo folder outside any project counts too, if it has
 cargo's own mark. Links are not followed. Never code, commits or worktrees.
 
-A folder stays while cargo is building in it or a program runs from it. The second check needs Linux.
+A folder stays while cargo is building in it or a program runs from it.
 All of this is checked again just before removing.
 
 ## What "merged" means
@@ -71,13 +97,20 @@ worktree yourself.
 Sizes are the space files take on disk. On btrfs and similar, files can share space or be compressed, so
 you may get back less.
 
-## Build
+## Build it yourself
 
-Needs Clang 16 or newer and Blood 0.0.20.
+Needs Clang 16 or newer and [Blood](https://github.com/anomalyco/blood#get-started) 0.0.20.
 
 ```sh
+git clone https://github.com/weskor/drain && cd drain
 blood build -o drain
-install -m 755 drain ~/.local/bin/
 ```
 
-`./check.sh` runs every test. MIT licensed.
+## Contributing
+
+Bug reports and pull requests are welcome; see [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+[MIT](LICENSE). The program includes Blood's standard library, also MIT; see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

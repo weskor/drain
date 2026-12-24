@@ -138,7 +138,7 @@ priv fn look(a: Args) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Process, st
     }
     for r in a.names { if !can_open(r) { std.sys.Stdio.eprintln("drain: cannot open ${path_text(r, "")}"); return 2 } }
     let all: Vec<Checkout> = if a.names.len() > 0 { find_checkouts(a.names.view_of()) } else { find_everything(home(), temp()) }
-    if all.len() == 0 { std.sys.Stdio.eprintln("drain: no git projects here; name a project or a folder that holds some"); return 1 }
+    if all.len() == 0 { std.sys.Stdio.eprintln("drain: no git projects here; name a project or a folder that holds some (and check that git is 2.36 or newer)"); return 1 }
     ask_git(mut all)
     let list: Vec<Checkout> = []
     for c in all { if !a.finished || c.finished() { list.push(c.clone()) } }
@@ -229,6 +229,8 @@ priv fn after_merge() -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Process, st
     let all: Vec<Checkout> = find_checkouts(["."])
     ask_git(mut all)
     let programs: Vec<Running> = running()
+    // Without a view of what is running, an agent at work in a worktree would go unseen.
+    if programs.len() == 0 { std.sys.Stdio.eprintln("drain: after-merge needs /proc to see what is running; nothing was removed"); return 0 }
     let cmd: std.sys.Command = std.sys.command("sh")
     let state: str = std.sys.Env.var("XDG_STATE_HOME") ?? std.path.join(home(), ".local/state")
     let log: str = std.path.join(state, "drain/log")
