@@ -64,6 +64,9 @@ priv fn say(text: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(t
 /// A note for a person who is waiting; not for a file or another program.
 priv fn note(text: str) needs { std.sys.Stdio } { if std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln(text) } }
 
+/// Progress, on one line that keeps changing.
+priv fn show(text: str) needs { std.sys.Stdio } { try { std.sys.Stdio.write_err_bytes(text)? } catch { std.sys.IoError { .. } => {} } }
+
 priv fn home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "" }
 
 /// Finds and measures the build folders of every checkout in `list`.
@@ -128,15 +131,22 @@ priv fn clean(a: Args) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Process, s
     for c in list { for b in c.builds { total += b.bytes; count += 1; say("${size_text(b.bytes)}  ${path_text(b.path, home())}\n") } }
     if count == 0 { say("Nothing to remove.\n"); return 0 }
     if !a.yes && !confirmed("Remove ${if count == 1 { "this build folder" } else { "these $count build folders" }}, ${size_text(total)}? [y/N] ") { say("Nothing was removed.\n"); return 130 }
+    let live: bool = std.sys.Stdio.is_tty(2)
+    let nth: u64 = 0
     let gone: u64 = 0
     let kept: u64 = 0
     for c in list {
         for b in c.builds {
-            if remove_build(c.path, b.path) is .Some(why) { kept += 1; std.sys.Stdio.eprintln("drain: left ${path_text(b.path, home())}: ${path_text(why, home())}") }
-            else { gone += b.bytes }
+            nth += 1
+            let head: str = "Removing $nth of $count: ${path_text(b.path, home())}, ${size_text(b.bytes)}"
+            let shown: u64 = 101
+            let left: Option<str> = remove_build(c.path, b.path) { percent => if live && percent != shown { shown = percent; show("\r\x1b[K$head, $percent%") } }
+            if live { show("\r\x1b[K") }
+            if left is .Some(why) { kept += 1; std.sys.Stdio.eprintln("drain: left ${path_text(b.path, home())}: ${path_text(why, home())}") }
+            else { gone += b.bytes; say("Removed ${path_text(b.path, home())}, ${size_text(b.bytes)}\n") }
         }
     }
-    say("Removed ${size_text(gone)}.\n")
+    say("Removed ${size_text(gone)} in all.\n")
     if kept > 0 { 1 } else { 0 }
 }
 

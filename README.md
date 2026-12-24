@@ -19,7 +19,7 @@ SIZE    STATE                  LAST COMMIT    WHERE
 Git worktrees are found wherever they are. To choose with [`bite`](https://github.com/weskor/bite):
 
 ```sh
-drain --paths ~/workspace | bite -m | xargs -d '\n' drain clean
+drain --paths ~/workspace | bite -m | xargs -rd '\n' drain clean
 ```
 
 ## What it removes

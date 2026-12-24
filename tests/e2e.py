@@ -56,7 +56,7 @@ def looking_changes_nothing():
 def clean_removes_only_the_build_folders():
     with Lab() as l:
         d = l.project(); cargo(d); cargo(d + "/crates/deep"); put(d + "/web/package.json"); put(d + "/web/node_modules/a/i.js"); put(d + "/web/node_modules/b/node_modules/c/i.js"); put(d + "/.env", "secret")
-        rc, out, err = l.run("clean", "--yes", "one"); eq((rc, err), (0, "")); eq(out.count("\n"), 4)
+        rc, out, err = l.run("clean", "--yes", "one"); eq((rc, err), (0, "")); eq(out.count("\n"), 7)
         for gone in ("target", "crates/deep/target", "web/node_modules"): assert not there(d, gone), gone
         for kept in ("src/main.rs", ".env", "web/package.json", ".gitignore", "crates/deep"): assert there(d, kept), kept
         eq(git(d, "log", "--oneline").count("\n"), 1); eq(l.run("clean", "-y", "one")[:2], (0, "Nothing to remove.\n"))
@@ -123,6 +123,15 @@ def it_asks_first():
         rc, out, _ = l.run("clean", "a"); eq(rc, 130); assert "Nothing was removed" in out and there(d, "target")   # no terminal
         for no in (b"n\n", b"\n", b"\x04"): rc, out = l.asked(no, "clean", "a"); eq(rc, 130); assert there(d, "target"), out
         rc, out = l.asked(b"y\n", "clean", "a"); eq(rc, 0); assert "Removed" in out and not there(d, "target"), out
+
+@test
+def it_shows_how_far_it_is():
+    with Lab() as l:
+        d = l.project("a"); t = cargo(d); os.symlink(l.project("b"), t + "/debug/away")
+        for i in range(9000): put(f"{t}/debug/d{i % 40}/f{i}")
+        rc, out = l.asked(b"y\n", "clean", "a"); eq(rc, 0); assert "Removing 1 of 1: ~/a/target" in out and ", 0%" in out and "Removed ~/a/target" in out, out
+        assert len(set(x.split("%")[0] for x in out.split(", ") if "%" in x)) >= 3, out
+        assert not there(t) and there(l.dir, "b/src/main.rs"); cargo(d); rc, out, err = l.run("clean", "-y", "a"); eq((rc, err), (0, "")); assert "\r" not in out
 
 @test
 def one_wrong_name_stops_everything():

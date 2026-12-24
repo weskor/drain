@@ -239,12 +239,81 @@ priv fn cargo_holds(dir: str, depth: u64) -> bool needs { std.sys.Fs } {
     false
 }
 
+/// Some files of one folder, to remove together. `bytes` is the space they take.
+priv struct Batch { dir: std.bytes.Bytes, names: Vec<std.bytes.Bytes>, bytes: u64 }
+
+priv const FILES_AT_ONCE: u64 = 128
+priv const BATCHES_AT_ONCE: u64 = 64
+
+/// The files in `dir` and below, in batches. The marks at the top are left out: they go last.
+priv fn gather(dir: std.bytes.Bytes) -> Vec<Batch> needs { std.os.Libc } {
+    let out: Vec<Batch> = []
+    let dirs: Vec<std.bytes.Bytes> = [dir.clone()]
+    let top: bool = true
+    while dirs.len() > 0 {
+        let d: std.bytes.Bytes = dirs.pop() ?? std.bytes.Bytes.new()
+        let now: Batch = Batch { dir: d.clone(), names: [], bytes: 0 }
+        try {
+            let fd: std.os.DirFd = std.os.DirFd.open_dir_nofollow_bytes(d.view_of())?
+            defer std.os.DirFd.close_quiet(move fd)
+            let cur: std.os.DirCursor = std.os.DirCursor.new()
+            let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            while cur.next(fd, mut buf, DIRENT_CHUNK)? is .Some(e) {
+                let name: std.bytes.Bytes = std.bytes.Bytes.new()
+                name.push_bytes(buf.view_of()[e.name_off..e.name_off + e.name_len])
+                let st: std.sys.CStat = std.os.DirFd.fstatat_bytes(fd, name.view_of(), std.os.AT_SYMLINK_NOFOLLOW) catch { std.os.Errno { .. } => continue }
+                if std.sys.stat_meta(st).kind is .Dir {
+                    let sub: std.bytes.Bytes = d.clone()
+                    sub.push_byte('/')
+                    sub.push_bytes(name.view_of())
+                    dirs.push(sub)
+                    continue
+                }
+                if top && (std.bytes.eq(name.view_of(), b"CACHEDIR.TAG") || std.bytes.eq(name.view_of(), b".rustc_info.json")) { continue }
+                now.names.push(name)
+                now.bytes += std.sys.stat_blocks(st).to_u64() * 512 / std.num.max(std.sys.stat_nlink(st), 1)
+                if now.names.len() >= FILES_AT_ONCE { out.push(std.mem.replace<Batch>(mut now, Batch { dir: d.clone(), names: [], bytes: 0 })) }
+            }
+        } catch { std.os.Errno { .. } => {} }
+        if now.names.len() > 0 { out.push(now) }
+        top = false
+    }
+    out
+}
+
+/// Removes a batch, by name from its opened folder. What will not go is left for `remove_build`,
+/// which reports it.
+priv fn remove_batch(b: Batch) -> u64 needs { std.os.Libc } {
+    try {
+        let fd: std.os.DirFd = std.os.DirFd.open_dir_nofollow_bytes(b.dir.view_of())?
+        defer std.os.DirFd.close_quiet(move fd)
+        for n in b.names { std.os.DirFd.unlink_at_bytes(fd, n.view_of(), 0) catch { std.os.Errno { .. } => {} } }
+    } catch { std.os.Errno { .. } => {} }
+    b.bytes
+}
+
 /// Removes one build folder of `checkout`, or says why not. Everything is checked again first.
-pub fn remove_build(checkout: str, build: str) -> Option<str> needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+/// `tell` hears how many percent is done.
+pub fn remove_build(checkout: str, build: str, tell: |u64| -> ()) -> Option<str> needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.tasks.Tasks } {
     if !within(build, checkout) || build.len() <= checkout.len() { return .Some("it is not inside the checkout") }
     if !looks_built(build) { return .Some("it no longer looks like a build folder") }
     if only_ignored(checkout, [build.clone()]).len() != 1 { return .Some("git does not ignore it") }
     if in_use(build) is .Some(why) { return .Some(why) }
+    tell(0)
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_str(build)
+    let work: Vec<Batch> = gather(raw)
+    let all: u64 = 1
+    for b in work { all += b.bytes }
+    let gone: u64 = 0
+    let at: u64 = 0
+    while at < work.len() {
+        let end: u64 = std.num.min(at + BATCHES_AT_ONCE, work.len())
+        let freed: Vec<u64> = std.tasks.par_map_dynamic(work.view_of()[at..end], 1) { b => remove_batch(b) }
+        for f in freed { gone += f }
+        at = end
+        tell(gone * 100 / all)
+    }
     try {
         // The marks go last, so a removal that was cut short can be found and finished.
         for e in std.sys.Fs.list(build)? {
